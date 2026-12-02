@@ -563,14 +563,14 @@ static BOOL handle_enum_display_settings_common(
 }
 
 static BOOL WINAPI hooked_enum_display_settings_w(LPCWSTR lpszDeviceName, DWORD iModeNum, DEVMODEW* lpDevMode) {
-    auto orig = s_enum_display_settings_w_hook->get_original<decltype(&::EnumDisplaySettingsW)>();
+    auto orig = s_enum_display_settings_w_hook->get_original<decltype(::EnumDisplaySettingsW)>();
     return handle_enum_display_settings_common(lpszDeviceName, iModeNum, lpDevMode, [&](LPCWSTR d, DWORD m, DEVMODEW* dm) {
         return orig(d, m, dm);
     });
 }
 
 static BOOL WINAPI hooked_enum_display_settings_ex_w(LPCWSTR lpszDeviceName, DWORD iModeNum, DEVMODEW* lpDevMode, DWORD dwFlags) {
-    auto orig = s_enum_display_settings_ex_w_hook->get_original<decltype(&::EnumDisplaySettingsExW)>();
+    auto orig = s_enum_display_settings_ex_w_hook->get_original<decltype(::EnumDisplaySettingsExW)>();
     return handle_enum_display_settings_common(lpszDeviceName, iModeNum, lpDevMode, [&](LPCWSTR d, DWORD m, DEVMODEW* dm) {
         return orig(d, m, dm, dwFlags);
     });
