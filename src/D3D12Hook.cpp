@@ -1,5 +1,6 @@
 #include <thread>
 #include <future>
+#include <mutex>
 #include <unordered_set>
 #include <stacktrace>
 #include <cstring>
@@ -436,6 +437,80 @@ static bool matches_refcount_probe(IUnknown* candidate, const HeldRefcountProbe&
     return match;
 }
 
+// D3DMetal stores its internal C++ D3DMCommandQueue* subobject inside DXGISwapChain (e.g. swap_chain + 0x18),
+// which lives inside the same D3D12CommandQueue allocation at a small fixed offset from ID3D12CommandQueue*
+// (e.g. command_queue + 0x58). Locate it via address proximity + readable C++ vtable with zero COM calls.
+static uint32_t scan_for_d3dmetal_subobject_match(
+    void* object,
+    ID3D12CommandQueue* command_queue,
+    const void* device,
+    const void* factory,
+    const void* swap_chain1,
+    const void* swap_chain)
+{
+    if (object == nullptr || command_queue == nullptr) {
+        return 0;
+    }
+
+    const auto abs_diff = [](uintptr_t a, uintptr_t b) -> uintptr_t {
+        return a > b ? (a - b) : (b - a);
+    };
+
+    const auto cq_addr = reinterpret_cast<uintptr_t>(command_queue);
+    const uintptr_t other_addrs[] = {
+        reinterpret_cast<uintptr_t>(device),
+        reinterpret_cast<uintptr_t>(factory),
+        reinterpret_cast<uintptr_t>(swap_chain1),
+        reinterpret_cast<uintptr_t>(swap_chain),
+    };
+
+    constexpr uintptr_t MAX_SUBOBJECT_DELTA = 0x2000;
+    uint32_t best_offset = 0;
+    uintptr_t best_diff = MAX_SUBOBJECT_DELTA + 1;
+
+    for (uint32_t i = 0; i < COMMAND_QUEUE_SCAN_BYTES; i += sizeof(void*)) {
+        uintptr_t raw = 0;
+        if (!safe_read_ptr(reinterpret_cast<uintptr_t>(object) + i, raw)) {
+            break;
+        }
+
+        if (raw < 0x10000 || (raw & (sizeof(void*) - 1)) != 0) {
+            continue;
+        }
+
+        const auto diff = abs_diff(raw, cq_addr);
+        if (diff == 0 || diff > MAX_SUBOBJECT_DELTA || diff >= best_diff) {
+            continue;
+        }
+
+        bool closer_to_other = false;
+        for (const auto other : other_addrs) {
+            if (other != 0 && abs_diff(raw, other) <= diff) {
+                closer_to_other = true;
+                break;
+            }
+        }
+        if (closer_to_other) {
+            continue;
+        }
+
+        uintptr_t raw_vtable = 0;
+        if (!safe_read_ptr(raw, raw_vtable) || raw_vtable < 0x10000 || (raw_vtable & (sizeof(void*) - 1)) != 0) {
+            continue;
+        }
+
+        void* slot0 = nullptr;
+        if (!safe_read_ptr(raw_vtable, slot0) || !is_likely_code_ptr(slot0)) {
+            continue;
+        }
+
+        best_offset = i;
+        best_diff = diff;
+    }
+
+    return best_offset;
+}
+
 static uint32_t scan_for_refcount_match(void* object, const HeldRefcountProbe& probe) {
     if (object == nullptr || !probe.valid) {
         return 0;
@@ -822,12 +897,19 @@ bool D3D12Hook::hook() {
         }
     }
 
-    // Wine/D3DMetal: the queue may be stored under a different (wrapped) pointer, identify it by refcount
+    // Wine/D3DMetal: the swapchain often stores an internal D3DMCommandQueue* subobject at a fixed offset
+    // inside the same allocation as command_queue (zero COM calls), or a wrapped COM queue (refcount scan).
     if (s_command_queue_offset == 0 && wine) {
-        s_command_queue_offset = scan_for_refcount_match(swap_chain1, command_queue_refcount_probe);
+        s_command_queue_offset = scan_for_d3dmetal_subobject_match(swap_chain1, command_queue, device, factory, swap_chain1, swap_chain);
 
         if (s_command_queue_offset != 0) {
-            spdlog::info("Found command queue offset via Wine refcount scan: {:x}", s_command_queue_offset);
+            spdlog::info("Found command queue offset via Wine/D3DMetal subobject scan: 0x{:X}", s_command_queue_offset);
+        } else {
+            s_command_queue_offset = scan_for_refcount_match(swap_chain1, command_queue_refcount_probe);
+
+            if (s_command_queue_offset != 0) {
+                spdlog::info("Found command queue offset via Wine refcount scan: {:x}", s_command_queue_offset);
+            }
         }
     }
 
@@ -856,6 +938,24 @@ bool D3D12Hook::hook() {
                     (scan_base & (sizeof(void*) - 1)) != 0 ||
                     !safe_read_ptr(scan_base, first_qword)) {
                     continue;
+                }
+
+                if (wine && require_same_vtable) {
+                    const auto nested_subobj_offset = scan_for_d3dmetal_subobject_match((void*)scan_base, command_queue, device, factory, swap_chain1, swap_chain);
+                    if (nested_subobj_offset != 0) {
+                        if (m_using_frame_generation_swapchain) {
+                            target_swapchain = (IDXGISwapChain3*)scan_base;
+                        } else {
+                            m_using_proton_swapchain = true;
+                        }
+
+                        s_command_queue_offset = nested_subobj_offset;
+                        s_proton_swapchain_offset = base;
+                        should_break = true;
+
+                        spdlog::info("Found nested command queue offset via Wine/D3DMetal subobject scan: 0x{:X} (base 0x{:X})", nested_subobj_offset, base);
+                        break;
+                    }
                 }
 
                 for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
@@ -936,7 +1036,7 @@ bool D3D12Hook::hook() {
             s_wine_cq_delta = (intptr_t)((uintptr_t)command_queue - raw);
 
             if (s_wine_cq_delta != 0) {
-                spdlog::info("Wine command queue delta: 0x{:X}", (uintptr_t)s_wine_cq_delta);
+                spdlog::info("Wine command queue delta: 0x{:X} ({})", (uintptr_t)s_wine_cq_delta, s_wine_cq_delta);
             }
         }
     }
@@ -980,11 +1080,14 @@ void D3D12Hook::hook_impl() {
 }
 
 bool D3D12Hook::unhook() {
-    while (g_framework == nullptr) {
-        std::this_thread::yield();
+    if (!m_hooked) {
+        return true;
     }
 
-    std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
+    std::unique_lock<std::recursive_mutex> lock{};
+    if (g_framework != nullptr) {
+        lock = std::unique_lock<std::recursive_mutex>{g_framework->get_hook_monitor_mutex()};
+    }
 
     if (!m_hooked) {
         return true;
@@ -1073,6 +1176,24 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     // Wine/D3DMetal: adjust the raw swapchain pointer by the delta computed in hook() (no COM calls)
     if (s_wine_cq_delta != 0) {
         d3d12->m_command_queue = (ID3D12CommandQueue*)((uintptr_t)d3d12->m_command_queue + s_wine_cq_delta);
+    }
+
+    if (is_wine_on_macos()) {
+        static bool s_logged_wine_present = false;
+        if (!s_logged_wine_present) {
+            s_logged_wine_present = true;
+            uintptr_t cq_vtable = 0;
+            if (d3d12->m_command_queue != nullptr) {
+                safe_read_ptr((uintptr_t)d3d12->m_command_queue, cq_vtable);
+            }
+            spdlog::info(
+                "Wine present() active: swap_chain=0x{:X}, m_command_queue=0x{:X}, cq_vtable=0x{:X}, offset=0x{:X}, delta=0x{:X}",
+                (uintptr_t)swap_chain,
+                (uintptr_t)d3d12->m_command_queue,
+                cq_vtable,
+                d3d12->s_command_queue_offset,
+                (uintptr_t)s_wine_cq_delta);
+        }
     }
 
     if (d3d12->m_swapchain_0 == nullptr) {
