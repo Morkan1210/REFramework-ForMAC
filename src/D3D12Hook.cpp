@@ -193,17 +193,150 @@ static intptr_t s_wine_cq_delta = 0; // (our queue pointer) - (raw pointer found
 
 struct HeldRefcountProbe {
     IUnknown* object{};
+    void** vtable{};
+    HMODULE vtable_module{};
     ULONG held_refcount{};
     bool valid{};
 };
+
+// VirtualQuery-based checks avoid raising access-violation exceptions that a game's
+// Vectored Exception Handler (VEH) would intercept before __try/__except sees them.
+static bool is_readable_memory(const void* ptr, size_t size) {
+    if (ptr == nullptr || size == 0) {
+        return false;
+    }
+
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr < 0x10000 || addr > UINTPTR_MAX - size) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi)) {
+        return false;
+    }
+
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+
+    const DWORD prot = mbi.Protect & 0xFF;
+    constexpr DWORD readable_mask =
+        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((prot & readable_mask) == 0) {
+        return false;
+    }
+
+    const auto region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const auto region_end = region_start + mbi.RegionSize;
+    return addr >= region_start && (addr + size) <= region_end;
+}
+
+static bool is_executable_code(const void* ptr) {
+    if (ptr == nullptr) {
+        return false;
+    }
+
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr < 0x10000) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi)) {
+        return false;
+    }
+
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+
+    const DWORD prot = mbi.Protect & 0xFF;
+    constexpr DWORD exec_mask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (prot & exec_mask) != 0;
+}
+
+static bool same_allocation_base(const void* a, const void* b) {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi_a{};
+    MEMORY_BASIC_INFORMATION mbi_b{};
+    if (VirtualQuery(a, &mbi_a, sizeof(mbi_a)) != sizeof(mbi_a) ||
+        VirtualQuery(b, &mbi_b, sizeof(mbi_b)) != sizeof(mbi_b)) {
+        return false;
+    }
+
+    return mbi_a.AllocationBase != nullptr && mbi_a.AllocationBase == mbi_b.AllocationBase;
+}
+
+static HMODULE module_for_address(const void* addr) {
+    if (!is_executable_code(addr)) {
+        return nullptr;
+    }
+
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(addr),
+            &mod)) {
+        return nullptr;
+    }
+
+    return mod;
+}
+
+static bool is_allowed_com_module(HMODULE mod, HMODULE probe_mod) {
+    if (mod == nullptr) {
+        return false;
+    }
+
+    if (mod == probe_mod) {
+        return true;
+    }
+
+    static constexpr const char* ALLOWED_MODULES[] = {
+        "d3d12.dll",
+        "d3d12core.dll",
+        "dxgi.dll",
+        "sl.interposer.dll",
+        "sl.dlss_g.dll",
+        "nvngx_dlssg.dll",
+        "amd_fidelityfx_framegeneration_dx12.dll",
+    };
+
+    for (const auto* name : ALLOWED_MODULES) {
+        const auto allowed = GetModuleHandleA(name);
+        if (allowed != nullptr && mod == allowed) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 // These helpers use __try/__except, so they must not contain C++ objects that need unwinding.
 static HeldRefcountProbe hold_refcount_probe(IUnknown* object) {
     HeldRefcountProbe probe{};
 
-    if (object == nullptr || IsBadReadPtr(object, sizeof(void*))) {
+    if (object == nullptr || !is_readable_memory(object, sizeof(void*))) {
         return probe;
     }
+
+    auto vtable = *reinterpret_cast<void***>(object);
+    if (vtable == nullptr || !is_readable_memory(vtable, 3 * sizeof(void*))) {
+        return probe;
+    }
+
+    if (!is_executable_code(vtable[1]) || !is_executable_code(vtable[2])) {
+        return probe;
+    }
+
+    probe.vtable = vtable;
+    probe.vtable_module = module_for_address(vtable[1]);
 
     __try {
         probe.object = object;
@@ -229,20 +362,70 @@ static void release_refcount_probe(HeldRefcountProbe& probe) {
 
     probe.valid = false;
     probe.object = nullptr;
+    probe.vtable = nullptr;
+    probe.vtable_module = nullptr;
     probe.held_refcount = 0;
 }
 
-static bool matches_refcount_probe(IUnknown* candidate, const HeldRefcountProbe& probe) {
-    if (!probe.valid || candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+static bool has_valid_com_vtable(IUnknown* candidate, const HeldRefcountProbe& probe, bool require_same_vtable) {
+    if (!probe.valid || probe.vtable == nullptr || candidate == nullptr) {
+        return false;
+    }
+
+    if ((reinterpret_cast<uintptr_t>(candidate) & (sizeof(void*) - 1)) != 0) {
+        return false;
+    }
+
+    if (!is_readable_memory(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    auto vtable = *reinterpret_cast<void***>(candidate);
+    if (vtable == nullptr ||
+        (reinterpret_cast<uintptr_t>(vtable) & (sizeof(void*) - 1)) != 0 ||
+        !is_readable_memory(vtable, 3 * sizeof(void*))) {
+        return false;
+    }
+
+    if (require_same_vtable && vtable != probe.vtable) {
+        return false;
+    }
+
+    if (!is_executable_code(vtable[0]) || !is_executable_code(vtable[1]) || !is_executable_code(vtable[2])) {
+        return false;
+    }
+
+    if (probe.vtable_module != nullptr) {
+        const auto mod0 = module_for_address(vtable[0]);
+        const auto mod1 = module_for_address(vtable[1]);
+        const auto mod2 = module_for_address(vtable[2]);
+        if (mod1 == nullptr || mod0 != mod1 || mod2 != mod1) {
+            return false;
+        }
+        return require_same_vtable || is_allowed_com_module(mod1, probe.vtable_module);
+    }
+
+    return vtable == probe.vtable ||
+        (same_allocation_base(vtable[0], vtable[1]) &&
+         same_allocation_base(vtable[1], vtable[2]) &&
+         same_allocation_base(vtable[1], probe.vtable[1]));
+}
+
+static bool matches_refcount_probe(IUnknown* candidate, const HeldRefcountProbe& probe, bool require_same_vtable = false) {
+    if (!has_valid_com_vtable(candidate, probe, require_same_vtable)) {
         return false;
     }
 
     bool match = false;
 
     __try {
-        const auto addref_result = candidate->AddRef();
-        const auto release_result = candidate->Release();
-        match = addref_result == probe.held_refcount + 1 && release_result == probe.held_refcount;
+        const auto r1 = candidate->AddRef();
+        const auto r2 = probe.object->AddRef();
+        probe.object->Release();
+        const auto r3 = candidate->Release();
+        match = (r1 == probe.held_refcount + 1) &&
+                (r2 == probe.held_refcount + 2) &&
+                (r3 == probe.held_refcount);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // Invalid COM pointer, ignore
     }
@@ -255,17 +438,19 @@ static uint32_t scan_for_refcount_match(void* object, const HeldRefcountProbe& p
         return 0;
     }
 
-    for (auto i = 0; i < COMMAND_QUEUE_SCAN_BYTES; i += sizeof(void*)) {
-        const auto base = (uintptr_t)object + i;
+    for (const bool require_same_vtable : {true, false}) {
+        for (auto i = 0; i < COMMAND_QUEUE_SCAN_BYTES; i += sizeof(void*)) {
+            const auto base = (uintptr_t)object + i;
 
-        if (IsBadReadPtr((void*)base, sizeof(void*))) {
-            break;
-        }
+            if (!is_readable_memory((void*)base, sizeof(void*))) {
+                break;
+            }
 
-        auto data = *(IUnknown**)base;
+            auto data = *(IUnknown**)base;
 
-        if (matches_refcount_probe(data, probe)) {
-            return i;
+            if (matches_refcount_probe(data, probe, require_same_vtable)) {
+                return i;
+            }
         }
     }
 
@@ -586,12 +771,19 @@ bool D3D12Hook::hook() {
         release_refcount_probe(command_queue_refcount_probe);
     }};
 
+    if (wine && command_queue_refcount_probe.valid) {
+        spdlog::info(
+            "Wine command queue probe ready: vtable=0x{:X}, module=0x{:X}",
+            (uintptr_t)command_queue_refcount_probe.vtable,
+            (uintptr_t)command_queue_refcount_probe.vtable_module);
+    }
+
     // Find the command queue offset in the swapchain
     for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
         const auto base = (uintptr_t)swap_chain1 + i;
 
         // reached the end
-        if (IsBadReadPtr((void*)base, sizeof(void*))) {
+        if (!is_readable_memory((void*)base, sizeof(void*))) {
             break;
         }
 
@@ -613,21 +805,6 @@ bool D3D12Hook::hook() {
         }
     }
 
-    // Wine/D3DMetal last resort: hardcoded offset reported in upstream PR #1589
-    if (s_command_queue_offset == 0 && wine) {
-        constexpr uint32_t WINE_D3DMETAL_CQ_OFFSET = 0x4C8;
-        const auto base = (uintptr_t)swap_chain1 + WINE_D3DMETAL_CQ_OFFSET;
-
-        if (!IsBadReadPtr((void*)base, sizeof(void*))) {
-            auto candidate = *(ID3D12CommandQueue**)base;
-
-            if (candidate != nullptr && !IsBadReadPtr((void*)candidate, sizeof(void*))) {
-                s_command_queue_offset = WINE_D3DMETAL_CQ_OFFSET;
-                spdlog::warn("Wine: using hardcoded command queue offset 0x{:x} (D3DMetal fallback)", WINE_D3DMETAL_CQ_OFFSET);
-            }
-        }
-    }
-
     auto target_swapchain = swap_chain;
 
     // Scan throughout the swapchain for a valid pointer to scan through
@@ -639,20 +816,22 @@ bool D3D12Hook::hook() {
             const auto pre_scan_base = (uintptr_t)swap_chain1 + base;
 
             // reached the end
-            if (IsBadReadPtr((void*)pre_scan_base, sizeof(void*))) {
+            if (!is_readable_memory((void*)pre_scan_base, sizeof(void*))) {
                 break;
             }
 
             const auto scan_base = *(uintptr_t*)pre_scan_base;
 
-            if (scan_base == 0 || IsBadReadPtr((void*)scan_base, sizeof(void*))) {
+            if (scan_base == 0 ||
+                (scan_base & (sizeof(void*) - 1)) != 0 ||
+                !is_readable_memory((void*)scan_base, sizeof(void*))) {
                 continue;
             }
 
             for (auto i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
                 const auto pre_data = scan_base + i;
 
-                if (IsBadReadPtr((void*)pre_data, sizeof(void*))) {
+                if (!is_readable_memory((void*)pre_data, sizeof(void*))) {
                     break;
                 }
 
@@ -689,6 +868,21 @@ bool D3D12Hook::hook() {
         }
     }
 
+    // Wine/D3DMetal last resort: hardcoded offset reported in upstream PR #1589
+    if (s_command_queue_offset == 0 && wine) {
+        constexpr uint32_t WINE_D3DMETAL_CQ_OFFSET = 0x4C8;
+        const auto base = (uintptr_t)swap_chain1 + WINE_D3DMETAL_CQ_OFFSET;
+
+        if (is_readable_memory((void*)base, sizeof(void*))) {
+            auto candidate = *(ID3D12CommandQueue**)base;
+
+            if (has_valid_com_vtable(candidate, command_queue_refcount_probe, false)) {
+                s_command_queue_offset = WINE_D3DMETAL_CQ_OFFSET;
+                spdlog::warn("Wine: using hardcoded command queue offset 0x{:x} (D3DMetal fallback)", WINE_D3DMETAL_CQ_OFFSET);
+            }
+        }
+    }
+
     if (s_command_queue_offset == 0) {
         spdlog::error("Failed to find command queue offset");
         return false;
@@ -697,12 +891,23 @@ bool D3D12Hook::hook() {
     // Wine/D3DMetal: remember how far the raw pointer stored in the swapchain is from our real queue pointer.
     // present() adds this difference back with plain arithmetic, so no COM calls are needed there.
     if (wine && s_command_queue_offset != 0) {
-        const auto scan_object = m_using_proton_swapchain ? *(uintptr_t*)((uintptr_t)swap_chain1 + s_proton_swapchain_offset) : (uintptr_t)swap_chain1;
-        const auto raw = *(uintptr_t*)(scan_object + s_command_queue_offset);
-        s_wine_cq_delta = (intptr_t)((uintptr_t)command_queue - raw);
+        const bool uses_nested_swapchain = m_using_proton_swapchain || (m_using_frame_generation_swapchain && s_proton_swapchain_offset != 0);
+        uintptr_t scan_object = (uintptr_t)swap_chain1;
+        if (uses_nested_swapchain) {
+            const auto ptr_loc = (uintptr_t)swap_chain1 + s_proton_swapchain_offset;
+            if (is_readable_memory((void*)ptr_loc, sizeof(void*))) {
+                scan_object = *(uintptr_t*)ptr_loc;
+            }
+        }
 
-        if (s_wine_cq_delta != 0) {
-            spdlog::info("Wine command queue delta: 0x{:X}", (uintptr_t)s_wine_cq_delta);
+        const auto raw_loc = scan_object + s_command_queue_offset;
+        if (is_readable_memory((void*)raw_loc, sizeof(void*))) {
+            const auto raw = *(uintptr_t*)raw_loc;
+            s_wine_cq_delta = (intptr_t)((uintptr_t)command_queue - raw);
+
+            if (s_wine_cq_delta != 0) {
+                spdlog::info("Wine command queue delta: 0x{:X}", (uintptr_t)s_wine_cq_delta);
+            }
         }
     }
 
