@@ -1,9 +1,15 @@
-#include <thread>
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <future>
 #include <mutex>
-#include <unordered_set>
 #include <stacktrace>
-#include <cstring>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <wrl/client.h>
 
 #include <spdlog/spdlog.h>
@@ -155,7 +161,7 @@ void D3D12Hook::hook_streamline(HMODULE dlssg_module) try {
 // True only for Wine running on a macOS host (CrossOver / Game Porting Toolkit, where D3D12 is D3DMetal).
 // Wine exports wine_get_version/wine_get_host_version from ntdll.dll; real Windows does not.
 // Linux/Proton/Steam Deck report "Linux" here and keep the original code paths.
-static bool is_wine_on_macos() {
+bool D3D12Hook::is_wine_on_macos() {
     static const bool result = []() {
         const auto ntdll = GetModuleHandleA("ntdll.dll");
 
@@ -256,6 +262,421 @@ static bool is_likely_code_ptr(const void* ptr) {
     // Outside Wine's VirtualAlloc arena (MEM_FREE or VirtualQuery failure): verify readable instructions
     uint32_t probe_bytes = 0;
     return safe_read_memory(ptr, &probe_bytes, sizeof(probe_bytes));
+}
+
+namespace wine_display_modes {
+struct CustomDisplayMode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t hz;
+};
+
+static constexpr CustomDisplayMode CUSTOM_MODES[] = {
+    {1920, 1260, 60},
+    {1920, 1260, 120},
+    {2560, 1680, 60},
+    {2560, 1680, 120},
+    {3024, 1986, 60},
+    {3024, 1986, 120},
+    {2560, 1440, 120},
+    {2560, 1440, 240},
+};
+
+struct CachedEnumModes {
+    UINT real_count{};
+    DEVMODEW template_dm{};
+    bool has_template{};
+    std::vector<CustomDisplayMode> extra_modes{};
+};
+
+static std::unique_ptr<PointerHook> s_get_display_mode_list_hook{};
+static std::unique_ptr<PointerHook> s_get_display_mode_list1_hook{};
+static std::unique_ptr<FunctionHook> s_enum_display_settings_w_hook{};
+static std::unique_ptr<FunctionHook> s_enum_display_settings_ex_w_hook{};
+static std::mutex s_enum_cache_mutex{};
+static std::unordered_map<std::wstring, CachedEnumModes> s_enum_cache{};
+thread_local bool s_in_dxgi_mode_hook = false;
+thread_local bool s_in_enum_display_settings = false;
+
+static double rational_hz(const DXGI_RATIONAL& r) {
+    return r.Denominator != 0 ? static_cast<double>(r.Numerator) / static_cast<double>(r.Denominator) : 0.0;
+}
+
+template <typename ModeDesc>
+static void merge_dxgi_modes(std::vector<ModeDesc>& modes, DXGI_FORMAT enum_format) {
+    for (const auto& cm : CUSTOM_MODES) {
+        const bool already_present = std::any_of(modes.begin(), modes.end(), [&](const ModeDesc& m) {
+            return m.Width == cm.width && m.Height == cm.height &&
+                std::abs(rational_hz(m.RefreshRate) - static_cast<double>(cm.hz)) <= 1.5;
+        });
+
+        if (!already_present) {
+            ModeDesc desc{};
+            desc.Width = cm.width;
+            desc.Height = cm.height;
+            desc.RefreshRate.Numerator = cm.hz * 1000u;
+            desc.RefreshRate.Denominator = 1000u;
+            desc.Format = enum_format;
+            desc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+            desc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+            if constexpr (std::is_same_v<ModeDesc, DXGI_MODE_DESC1>) {
+                desc.Stereo = FALSE;
+            }
+            modes.push_back(desc);
+        }
+    }
+
+    std::sort(modes.begin(), modes.end(), [](const ModeDesc& a, const ModeDesc& b) {
+        if (a.Width != b.Width) {
+            return a.Width < b.Width;
+        }
+        if (a.Height != b.Height) {
+            return a.Height < b.Height;
+        }
+        return rational_hz(a.RefreshRate) < rational_hz(b.RefreshRate);
+    });
+}
+
+template <typename Iface, typename ModeDesc>
+static HRESULT handle_get_display_mode_list(
+    Iface* self,
+    PointerHook* hook,
+    DXGI_FORMAT enum_format,
+    UINT flags,
+    UINT* p_num_modes,
+    ModeDesc* p_desc,
+    const char* api_name)
+{
+    using orig_fn_t = HRESULT(WINAPI*)(Iface*, DXGI_FORMAT, UINT, UINT*, ModeDesc*);
+    auto orig = hook->get_original<orig_fn_t>();
+
+    if (s_in_dxgi_mode_hook || p_num_modes == nullptr) {
+        return orig(self, enum_format, flags, p_num_modes, p_desc);
+    }
+
+    s_in_dxgi_mode_hook = true;
+    utility::ScopeGuard flag_guard{[]() {
+        s_in_dxgi_mode_hook = false;
+    }};
+
+    UINT orig_count = 0;
+    HRESULT hr = orig(self, enum_format, flags, &orig_count, nullptr);
+    if (FAILED(hr) || orig_count == 0) {
+        if (p_desc == nullptr) {
+            *p_num_modes = orig_count;
+        }
+        return hr;
+    }
+
+    std::vector<ModeDesc> modes(orig_count);
+    hr = orig(self, enum_format, flags, &orig_count, modes.data());
+    if (hr == DXGI_ERROR_MORE_DATA && orig_count > modes.size()) {
+        modes.resize(orig_count);
+        hr = orig(self, enum_format, flags, &orig_count, modes.data());
+    }
+    if (FAILED(hr)) {
+        return hr;
+    }
+    modes.resize(orig_count);
+
+    merge_dxgi_modes(modes, enum_format);
+
+    static std::mutex s_log_mutex{};
+    static std::unordered_set<uint64_t> s_logged_formats{};
+    {
+        std::lock_guard _{s_log_mutex};
+        const uint64_t key = (static_cast<uint64_t>(sizeof(ModeDesc)) << 32) | static_cast<uint32_t>(enum_format);
+        if (s_logged_formats.insert(key).second) {
+            spdlog::info("[WineDisplayModes] {}(fmt={}): {} original -> {} total modes", api_name, static_cast<uint32_t>(enum_format), orig_count, modes.size());
+        }
+    }
+
+    if (p_desc == nullptr) {
+        *p_num_modes = static_cast<UINT>(modes.size());
+        return S_OK;
+    }
+
+    const UINT capacity = *p_num_modes;
+    const UINT to_copy = (std::min)(capacity, static_cast<UINT>(modes.size()));
+    if (to_copy > 0) {
+        std::memcpy(p_desc, modes.data(), to_copy * sizeof(ModeDesc));
+    }
+
+    if (capacity < modes.size()) {
+        *p_num_modes = to_copy;
+        return DXGI_ERROR_MORE_DATA;
+    }
+
+    *p_num_modes = static_cast<UINT>(modes.size());
+    return S_OK;
+}
+
+static HRESULT WINAPI hooked_get_display_mode_list(
+    IDXGIOutput* self,
+    DXGI_FORMAT enum_format,
+    UINT flags,
+    UINT* p_num_modes,
+    DXGI_MODE_DESC* p_desc)
+{
+    return handle_get_display_mode_list(
+        self,
+        s_get_display_mode_list_hook.get(),
+        enum_format,
+        flags,
+        p_num_modes,
+        p_desc,
+        "GetDisplayModeList");
+}
+
+static HRESULT WINAPI hooked_get_display_mode_list1(
+    IDXGIOutput1* self,
+    DXGI_FORMAT enum_format,
+    UINT flags,
+    UINT* p_num_modes,
+    DXGI_MODE_DESC1* p_desc)
+{
+    return handle_get_display_mode_list(
+        self,
+        s_get_display_mode_list1_hook.get(),
+        enum_format,
+        flags,
+        p_num_modes,
+        p_desc,
+        "GetDisplayModeList1");
+}
+
+template <typename OrigCaller>
+static BOOL handle_enum_display_settings_common(
+    LPCWSTR lpszDeviceName,
+    DWORD iModeNum,
+    DEVMODEW* lpDevMode,
+    OrigCaller&& call_orig)
+{
+    if (s_in_enum_display_settings || lpDevMode == nullptr ||
+        iModeNum == ENUM_CURRENT_SETTINGS || iModeNum == ENUM_REGISTRY_SETTINGS) {
+        return call_orig(lpszDeviceName, iModeNum, lpDevMode);
+    }
+
+    if (call_orig(lpszDeviceName, iModeNum, lpDevMode)) {
+        return TRUE;
+    }
+
+    const std::wstring device_key = lpszDeviceName != nullptr ? lpszDeviceName : L"__DEFAULT__";
+
+    CachedEnumModes cached{};
+    bool found = false;
+    {
+        std::lock_guard _{s_enum_cache_mutex};
+        if (const auto it = s_enum_cache.find(device_key); it != s_enum_cache.end()) {
+            cached = it->second;
+            found = true;
+        }
+    }
+
+    if (!found) {
+        s_in_enum_display_settings = true;
+        utility::ScopeGuard flag_guard{[]() {
+            s_in_enum_display_settings = false;
+        }};
+
+        CachedEnumModes built{};
+        std::vector<DEVMODEW> real_modes{};
+        DEVMODEW probe{};
+        probe.dmSize = sizeof(DEVMODEW);
+
+        DWORD m = 0;
+        while (call_orig(lpszDeviceName, m, &probe)) {
+            if (!built.has_template && probe.dmPelsWidth > 0 && probe.dmPelsHeight > 0 && probe.dmBitsPerPel >= 32) {
+                built.template_dm = probe;
+                built.has_template = true;
+            }
+            real_modes.push_back(probe);
+            if (++m > 4096) {
+                break;
+            }
+            ZeroMemory(&probe, sizeof(probe));
+            probe.dmSize = sizeof(DEVMODEW);
+        }
+        built.real_count = m;
+
+        if (!built.has_template && !real_modes.empty()) {
+            built.template_dm = real_modes.back();
+            built.has_template = true;
+        }
+
+        if (!built.has_template) {
+            ZeroMemory(&probe, sizeof(probe));
+            probe.dmSize = sizeof(DEVMODEW);
+            if (call_orig(lpszDeviceName, ENUM_CURRENT_SETTINGS, &probe)) {
+                built.template_dm = probe;
+                built.has_template = true;
+            }
+        }
+
+        for (const auto& cm : CUSTOM_MODES) {
+            const bool exists = std::any_of(real_modes.begin(), real_modes.end(), [&](const DEVMODEW& dm) {
+                return dm.dmBitsPerPel >= 32 &&
+                    dm.dmPelsWidth == cm.width &&
+                    dm.dmPelsHeight == cm.height &&
+                    std::abs(static_cast<int>(dm.dmDisplayFrequency) - static_cast<int>(cm.hz)) <= 1;
+            });
+            if (!exists) {
+                built.extra_modes.push_back(cm);
+            }
+        }
+
+        spdlog::info("[WineDisplayModes] EnumDisplaySettingsW: {} OS modes + {} custom modes cached", built.real_count, built.extra_modes.size());
+
+        {
+            std::lock_guard _{s_enum_cache_mutex};
+            s_enum_cache.emplace(device_key, built);
+        }
+        cached = std::move(built);
+    }
+
+    if (!cached.has_template || iModeNum < cached.real_count) {
+        return FALSE;
+    }
+
+    const size_t extra_idx = static_cast<size_t>(iModeNum - cached.real_count);
+    if (extra_idx >= cached.extra_modes.size()) {
+        return FALSE;
+    }
+
+    const auto& cm = cached.extra_modes[extra_idx];
+    const WORD orig_size = lpDevMode->dmSize;
+    const WORD orig_extra = lpDevMode->dmDriverExtra;
+    const size_t copy_bytes = (std::min)(static_cast<size_t>(orig_size), sizeof(DEVMODEW));
+    if (copy_bytes < offsetof(DEVMODEW, dmDisplayFrequency) + sizeof(lpDevMode->dmDisplayFrequency)) {
+        return FALSE;
+    }
+
+    std::memcpy(lpDevMode, &cached.template_dm, copy_bytes);
+    lpDevMode->dmSize = orig_size;
+    lpDevMode->dmDriverExtra = orig_extra;
+    lpDevMode->dmPelsWidth = cm.width;
+    lpDevMode->dmPelsHeight = cm.height;
+    lpDevMode->dmBitsPerPel = 32;
+    lpDevMode->dmDisplayFrequency = cm.hz;
+    lpDevMode->dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    return TRUE;
+}
+
+static BOOL WINAPI hooked_enum_display_settings_w(LPCWSTR lpszDeviceName, DWORD iModeNum, DEVMODEW* lpDevMode) {
+    auto orig = s_enum_display_settings_w_hook->get_original<decltype(&::EnumDisplaySettingsW)>();
+    return handle_enum_display_settings_common(lpszDeviceName, iModeNum, lpDevMode, [&](LPCWSTR d, DWORD m, DEVMODEW* dm) {
+        return orig(d, m, dm);
+    });
+}
+
+static BOOL WINAPI hooked_enum_display_settings_ex_w(LPCWSTR lpszDeviceName, DWORD iModeNum, DEVMODEW* lpDevMode, DWORD dwFlags) {
+    auto orig = s_enum_display_settings_ex_w_hook->get_original<decltype(&::EnumDisplaySettingsExW)>();
+    return handle_enum_display_settings_common(lpszDeviceName, iModeNum, lpDevMode, [&](LPCWSTR d, DWORD m, DEVMODEW* dm) {
+        return orig(d, m, dm, dwFlags);
+    });
+}
+} // namespace wine_display_modes
+
+void D3D12Hook::install_wine_display_mode_hooks() {
+    static std::once_flag s_once{};
+    std::call_once(s_once, []() {
+        if (!is_wine_on_macos()) {
+            return;
+        }
+
+        spdlog::info("[WineDisplayModes] Installing DXGI & Win32 display mode injection hooks");
+
+        if (const auto user32 = LoadLibraryA("user32.dll")) {
+            if (const auto addr = GetProcAddress(user32, "EnumDisplaySettingsW")) {
+                wine_display_modes::s_enum_display_settings_w_hook =
+                    std::make_unique<FunctionHook>(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(&wine_display_modes::hooked_enum_display_settings_w));
+                if (wine_display_modes::s_enum_display_settings_w_hook->create()) {
+                    spdlog::info("[WineDisplayModes] Hooked EnumDisplaySettingsW");
+                } else {
+                    spdlog::warn("[WineDisplayModes] Failed to hook EnumDisplaySettingsW");
+                    wine_display_modes::s_enum_display_settings_w_hook.reset();
+                }
+            }
+
+            if (const auto addr = GetProcAddress(user32, "EnumDisplaySettingsExW")) {
+                wine_display_modes::s_enum_display_settings_ex_w_hook =
+                    std::make_unique<FunctionHook>(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(&wine_display_modes::hooked_enum_display_settings_ex_w));
+                if (wine_display_modes::s_enum_display_settings_ex_w_hook->create()) {
+                    spdlog::info("[WineDisplayModes] Hooked EnumDisplaySettingsExW");
+                } else {
+                    spdlog::warn("[WineDisplayModes] Failed to hook EnumDisplaySettingsExW");
+                    wine_display_modes::s_enum_display_settings_ex_w_hook.reset();
+                }
+            }
+        }
+
+        const auto dxgi_module = LoadLibraryA("dxgi.dll");
+        if (dxgi_module == nullptr) {
+            spdlog::warn("[WineDisplayModes] Failed to load dxgi.dll");
+            return;
+        }
+
+        const auto create_dxgi_factory = reinterpret_cast<decltype(CreateDXGIFactory)*>(GetProcAddress(dxgi_module, "CreateDXGIFactory"));
+        if (create_dxgi_factory == nullptr) {
+            spdlog::warn("[WineDisplayModes] CreateDXGIFactory export not found");
+            return;
+        }
+
+        IDXGIFactory1* factory = nullptr;
+        IDXGIAdapter1* adapter = nullptr;
+        IDXGIOutput* output = nullptr;
+        utility::ScopeGuard cleanup{[&]() {
+            if (output != nullptr) {
+                output->Release();
+            }
+            if (adapter != nullptr) {
+                adapter->Release();
+            }
+            if (factory != nullptr) {
+                factory->Release();
+            }
+        }};
+
+        if (FAILED(create_dxgi_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || factory == nullptr) {
+            spdlog::warn("[WineDisplayModes] CreateDXGIFactory failed");
+            return;
+        }
+
+        if (FAILED(factory->EnumAdapters1(0, &adapter)) || adapter == nullptr) {
+            spdlog::warn("[WineDisplayModes] EnumAdapters1(0) failed");
+            return;
+        }
+
+        if (FAILED(adapter->EnumOutputs(0, &output)) || output == nullptr) {
+            spdlog::warn("[WineDisplayModes] EnumOutputs(0) failed");
+            return;
+        }
+
+        void** output_vtable = nullptr;
+        if (!safe_read_ptr(reinterpret_cast<uintptr_t>(output), output_vtable) || output_vtable == nullptr) {
+            spdlog::warn("[WineDisplayModes] Failed to read IDXGIOutput vtable");
+            return;
+        }
+
+        try {
+            wine_display_modes::s_get_display_mode_list_hook =
+                std::make_unique<PointerHook>(&output_vtable[8], reinterpret_cast<void*>(&wine_display_modes::hooked_get_display_mode_list));
+            spdlog::info("[WineDisplayModes] Hooked IDXGIOutput::GetDisplayModeList (slot 8)");
+        } catch (const std::exception& e) {
+            spdlog::warn("[WineDisplayModes] Failed to hook IDXGIOutput::GetDisplayModeList: {}", e.what());
+        }
+
+        void* slot19 = nullptr;
+        if (safe_read_ptr(reinterpret_cast<uintptr_t>(&output_vtable[19]), slot19) && is_likely_code_ptr(slot19)) {
+            try {
+                wine_display_modes::s_get_display_mode_list1_hook =
+                    std::make_unique<PointerHook>(&output_vtable[19], reinterpret_cast<void*>(&wine_display_modes::hooked_get_display_mode_list1));
+                spdlog::info("[WineDisplayModes] Hooked IDXGIOutput1::GetDisplayModeList1 (slot 19)");
+            } catch (const std::exception& e) {
+                spdlog::warn("[WineDisplayModes] Failed to hook IDXGIOutput1::GetDisplayModeList1: {}", e.what());
+            }
+        }
+    });
 }
 
 static HMODULE module_for_address(const void* addr) {

@@ -99,6 +99,8 @@ public:
     }
 
     static void hook_streamline(HMODULE dlssg_module = nullptr);
+    static bool is_wine_on_macos();
+    static void install_wine_display_mode_hooks();
 
 protected:
     void hook_impl();

@@ -582,6 +582,9 @@ REFramework::REFramework(HMODULE reframework_module)
         suspender.resume();
     }
 
+    // On Wine/macOS, inject custom display resolutions (native Mac ratios & 240Hz external) before the game enumerates modes.
+    D3D12Hook::install_wine_display_mode_hooks();
+
     // Load the plugins early right after executable unpacking
     PluginLoader::get()->early_init();
 
@@ -1390,6 +1393,18 @@ bool REFramework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_pa
             m_cursor_state_changed = true;
         }
 
+        if (return_value && D3D12Hook::is_wine_on_macos()) {
+            if (w_param == 0) {
+                // Clamp Win32/winemac ShowCursor counter below 0 so macOS NSCursor actually hides.
+                int guard = 0;
+                while (::ShowCursor(FALSE) >= 0 && ++guard < 32) {}
+                ::SetCursor(nullptr);
+            } else {
+                int guard = 0;
+                while (::ShowCursor(TRUE) < 0 && ++guard < 32) {}
+            }
+        }
+
         return return_value;
     } break;
     default:
@@ -1943,7 +1958,8 @@ void REFramework::draw_ui() {
         remove_set_cursor_pos_patch();
 
         m_is_ui_focused = false;
-        if (m_last_draw_ui) {
+        if (m_last_draw_ui && (m_ref_forced_cursor_visible || !m_cursor_state)) {
+            m_ref_forced_cursor_visible = false;
             m_windows_message_hook->window_toggle_cursor(m_cursor_state);
         }
         m_dinput_hook->acknowledge_input();
@@ -1981,9 +1997,16 @@ void REFramework::draw_ui() {
     }
 
     // ImGui::GetIO().MouseDrawCursor = true;
-    if (!m_last_draw_ui || m_cursor_state_changed) {
+    if (!m_last_draw_ui) {
         m_cursor_state_changed = false;
-        m_windows_message_hook->window_toggle_cursor(true);
+        if (!m_cursor_state) {
+            m_ref_forced_cursor_visible = true;
+            m_windows_message_hook->window_toggle_cursor(true);
+        }
+    } else if (m_cursor_state_changed) {
+        // Game attempted to change cursor state while UI is open (already blocked in on_message).
+        // Do not re-post window_toggle_cursor(true), which would leak Win32 ShowCursor refcount.
+        m_cursor_state_changed = false;
     }
 
     ImGui::SetNextWindowPos(ImVec2(50, 50), ImGuiCond_::ImGuiCond_FirstUseEver);
@@ -2036,7 +2059,10 @@ void REFramework::draw_ui() {
 
     // if we pressed the X button to close the menu.
     if (m_last_draw_ui && !m_draw_ui) {
-        m_windows_message_hook->window_toggle_cursor(m_cursor_state);
+        if (m_ref_forced_cursor_visible || !m_cursor_state) {
+            m_ref_forced_cursor_visible = false;
+            m_windows_message_hook->window_toggle_cursor(m_cursor_state);
+        }
     }
 }
 
