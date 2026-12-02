@@ -235,17 +235,25 @@ static bool is_likely_code_ptr(const void* ptr) {
 
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-            return false;
+        if (mbi.State == MEM_COMMIT) {
+            if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+                return false;
+            }
+
+            const DWORD prot = mbi.Protect & 0xFF;
+            constexpr DWORD exec_mask =
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            return (prot & exec_mask) != 0;
         }
 
-        const DWORD prot = mbi.Protect & 0xFF;
-        constexpr DWORD exec_mask =
-            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-        return (prot & exec_mask) != 0;
+        // Wine on macOS reports MEM_FREE for macOS dyld-mapped frameworks (e.g. D3DMetal.framework)
+        // below user_space_limit that are outside Wine's VirtualAlloc arena.
+        if (mbi.State != MEM_FREE) {
+            return false;
+        }
     }
 
-    // Outside Wine's VirtualAlloc arena (e.g. macOS D3DMetal Mach-O code): verify readable instructions
+    // Outside Wine's VirtualAlloc arena (MEM_FREE or VirtualQuery failure): verify readable instructions
     uint32_t probe_bytes = 0;
     return safe_read_memory(ptr, &probe_bytes, sizeof(probe_bytes));
 }
@@ -578,6 +586,8 @@ bool D3D12Hook::hook() {
         return m_hooked;
     }
 
+    const auto wine = is_wine_on_macos();
+
     IDXGISwapChain1* swap_chain1{ nullptr };
     IDXGISwapChain3* swap_chain{ nullptr };
     ID3D12Device* device{ nullptr };
@@ -602,11 +612,15 @@ bool D3D12Hook::hook() {
         if (device != nullptr) {
             device->Release();
         }
-        if (hwnd != nullptr) {
-            ::DestroyWindow(hwnd);
-        }
-        if (wc.lpszClassName != nullptr) {
-            ::UnregisterClass(wc.lpszClassName, wc.hInstance);
+        // Wine/macOS: never destroy the dummy HWND from a background thread; macdrv_DestroyWindow
+        // acquires winemac locks in reverse order vs win32u client_surface_present (AB-BA deadlock).
+        if (!wine) {
+            if (hwnd != nullptr) {
+                ::DestroyWindow(hwnd);
+            }
+            if (wc.lpszClassName != nullptr) {
+                ::UnregisterClass(wc.lpszClassName, wc.hInstance);
+            }
         }
     }};
 
@@ -654,7 +668,7 @@ bool D3D12Hook::hook() {
 
     spdlog::info("Creating dummy device");
 
-    if (is_wine_on_macos()) {
+    if (wine) {
         // Wine/CrossOver/D3DMetal: skip the "is D3D12CreateDevice hooked?" check used in the else branch.
         // It compares the loaded d3d12.dll against the file on disk, which is not meaningful here
         // (this isn't Microsoft's d3d12.dll), and patching live D3DMetal code is risky.
@@ -745,23 +759,39 @@ bool D3D12Hook::hook() {
     // used in CreateSwapChainForHwnd fallback
 
     auto init_dummy_window = [&]() {
-        // fallback to CreateSwapChainForHwnd
-        wc.cbSize = sizeof(WNDCLASSEX);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = DefWindowProc;
-        wc.cbClsExtra = 0;
-        wc.cbWndExtra = 0;
-        wc.hInstance = GetModuleHandle(NULL);
-        wc.hIcon = NULL;
-        wc.hCursor = NULL;
-        wc.hbrBackground = NULL;
-        wc.lpszMenuName = NULL;
-        wc.lpszClassName = TEXT("REFRAMEWORK_DX12_DUMMY");
-        wc.hIconSm = NULL;
+        if (wine) {
+            static HWND s_wine_dummy_hwnd = nullptr;
+            if (s_wine_dummy_hwnd == nullptr || !::IsWindow(s_wine_dummy_hwnd)) {
+                WNDCLASSEX wine_wc{};
+                wine_wc.cbSize = sizeof(WNDCLASSEX);
+                wine_wc.style = CS_HREDRAW | CS_VREDRAW;
+                wine_wc.lpfnWndProc = DefWindowProc;
+                wine_wc.hInstance = GetModuleHandle(NULL);
+                wine_wc.lpszClassName = TEXT("REFRAMEWORK_DX12_DUMMY");
 
-        ::RegisterClassEx(&wc);
+                ::RegisterClassEx(&wine_wc);
+                s_wine_dummy_hwnd = ::CreateWindow(wine_wc.lpszClassName, TEXT("REF DX Dummy Window"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wine_wc.hInstance, NULL);
+            }
+            hwnd = s_wine_dummy_hwnd;
+        } else {
+            // fallback to CreateSwapChainForHwnd
+            wc.cbSize = sizeof(WNDCLASSEX);
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = DefWindowProc;
+            wc.cbClsExtra = 0;
+            wc.cbWndExtra = 0;
+            wc.hInstance = GetModuleHandle(NULL);
+            wc.hIcon = NULL;
+            wc.hCursor = NULL;
+            wc.hbrBackground = NULL;
+            wc.lpszMenuName = NULL;
+            wc.lpszClassName = TEXT("REFRAMEWORK_DX12_DUMMY");
+            wc.hIconSm = NULL;
 
-        hwnd = ::CreateWindow(wc.lpszClassName, TEXT("REF DX Dummy Window"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+            ::RegisterClassEx(&wc);
+
+            hwnd = ::CreateWindow(wc.lpszClassName, TEXT("REF DX Dummy Window"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        }
 
         swap_chain_desc1.BufferCount = 3;
         swap_chain_desc1.Width = 0;
@@ -856,7 +886,6 @@ bool D3D12Hook::hook() {
     s_command_queue_offset = 0;
     s_wine_cq_delta = 0;
 
-    const auto wine = is_wine_on_macos();
     auto command_queue_refcount_probe = wine ? hold_refcount_probe(command_queue) : HeldRefcountProbe{};
     utility::ScopeGuard refcount_guard{[&]() {
         release_refcount_probe(command_queue_refcount_probe);
@@ -1016,6 +1045,21 @@ bool D3D12Hook::hook() {
 
     if (s_command_queue_offset == 0) {
         spdlog::error("Failed to find command queue offset");
+        if (wine) {
+            static bool s_logged_swapchain_dump = false;
+            if (!s_logged_swapchain_dump) {
+                s_logged_swapchain_dump = true;
+                for (uint32_t off = 0; off < 16 * sizeof(void*); off += sizeof(void*)) {
+                    uintptr_t qword = 0;
+                    if (safe_read_ptr(reinterpret_cast<uintptr_t>(swap_chain1) + off, qword)) {
+                        spdlog::warn("Wine swap_chain1+0x{:02X} = 0x{:016X}", off, qword);
+                    } else {
+                        spdlog::warn("Wine swap_chain1+0x{:02X} = <unreadable>", off);
+                        break;
+                    }
+                }
+            }
+        }
         return false;
     }
 
