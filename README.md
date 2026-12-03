@@ -2,7 +2,7 @@
 
 Apple Silicon **macOS (Wine / CrossOver / Bridgeplay + D3DMetal 4)** 환경에서 **Monster Hunter Wilds** 및 RE Engine DX12 게임을 안정적으로 실행하기 위한 커스텀 포크입니다.
 
-- **릴리스 & 다운로드**: [v1.0 Release](https://github.com/Morkan1210/REFramework-ForMAC/releases/tag/v1.0)
+- **릴리스 & 다운로드**: [v1.0 Release (`v1.0-macos`)](https://github.com/Morkan1210/REFramework-ForMAC/releases/tag/v1.0-macos)
 - **상세 패치 내역**: [CHANGELOG_MACOS.md](CHANGELOG_MACOS.md)
 - **포함 Lua 스크립트**: [scripts/macos/mac_custom_resolutions.lua](scripts/macos/mac_custom_resolutions.lua)
 
