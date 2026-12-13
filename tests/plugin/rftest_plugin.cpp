@@ -11,18 +11,27 @@
 // The two callback re-entrancy tests run late because, without the fix, they deadlock the game. Before running them
 // the plugin waits for the Lua suites' result files (or a frame budget), writes every result so far, and pre-records
 // those two tests as FAIL, so a hang still leaves a complete results file behind. The two-state test (a plugin's Lua
-// state calling on its own thread while the main state calls) runs after them and is pre-recorded with them.
+// state calling on its own thread while the main state calls), the three swap chain tests (swap chains the plugin
+// creates for a window of its own and for the game's window; the second and third deadlock the game without the fix)
+// and the three tests of Presents for a window of the plugin's own (the second and third deadlock the game without the
+// fixes) run after them, in that order, and are pre-recorded with them.
+// The managed frame test at the game's teardown runs in the game's TerminateScene entry, while the runner closes the
+// game: it is pre-recorded as FAIL ("at shutdown:", which the runner does not wait for); the callback only records what
+// it sees, and a worker thread replaces the result.
 //
 // It also registers functions in REFramework's Lua state for the Lua regression suite: rftest_peek(address, size), a
 // guarded raw memory read (nil instead of a crash when the memory isn't readable), rftest_poke(address, value, size),
-// its guarded write, and the rftest_two_states_* functions the suite's helper for the two-state test calls.
+// its guarded write, rftest_fault_in_engine_call / rftest_engine_call_faults (a delegate method that faults inside an
+// engine frame) and the rftest_two_states_* functions the suite's helper for the two-state test calls.
 //
 // Build: tests/plugin/build.bat (MSVC, C++20; links dependencies/lua). Install: copy rftest_plugin.dll to
 // reframework/plugins.
 
 #include <windows.h>
+#include <dxgi1_2.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -54,12 +63,13 @@ struct Suite {
         set(test, ok ? "PASS" : "FAIL", detail);
     }
 
-    // Replaces an earlier entry only if it was pre-recorded as pending (the deadlock tests record their FAIL first);
-    // any other repeat of a name is a FAIL of its own, so a PASS can never hide a FAIL.
+    // Replaces an earlier entry only if it was pre-recorded as pending (the deadlock tests record their FAIL first) or
+    // as "at shutdown:" (a test that can only run at the game's exit; the runner does not wait for it, and reads the
+    // results after the exit); any other repeat of a name is a FAIL of its own, so a PASS can never hide a FAIL.
     void set(const std::string& test, const char* status, const std::string& detail) {
         for (auto& r : results) {
             if (r.name == test) {
-                if (r.detail.rfind("pending:", 0) == 0) {
+                if (r.detail.rfind("pending:", 0) == 0 || r.detail.rfind("at shutdown:", 0) == 0) {
                     r.status = status;
                     r.detail = detail;
                     log(r);
@@ -605,6 +615,183 @@ void regression_init_tests() {
     } else {
         S.record("get_params writes out_count 0 for a method without parameters", false, "System.Object.GetType missing");
     }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: the REType layout REFramework reads type info with.
+// ----------------------------------------------------------------------------------------------------------------
+// REType has two layouts: 0x60 (super +0x38, fields +0x50, classInfo +0x58) and 0x68 (each pointer 8 later). The
+// TypeInfo functions read through them: get_type_definition = classInfo, get_parent = super, the reflection property
+// lookup = fields of each type in the super chain. The MH Wilds beta (TDB 81, the release exe's name) is 0x60 and
+// release Wilds is 0x68; a build that picks the layout by game id reads the beta's classInfo as its field list, and
+// the DeltaTime lookup (FreeCam's) crashed the beta. The DeltaTime read runs only when classInfo and super read
+// right: with a wrong layout the field walk goes through a wrong pointer (rule 4), so it records a FAIL instead.
+const char* const RETYPE_LOGGED = "REType layout: REFramework detected the layout and logged it";
+const char* const RETYPE_CLASSINFO = "REType classInfo points back at its type definition";
+const char* const RETYPE_SUPER = "REType super chain of via.Transform: named types, via.Component next, ends in null";
+const char* const RETYPE_DELTATIME = "REType reflection property DeltaTime of a transform the test creates";
+
+// The name of a type info, or nullptr when it isn't readable as one (larger layout, name at +0x20).
+const char* type_info_name(API::TypeInfo* ti) {
+    if (ti == nullptr || ((uintptr_t)ti & 7) != 0 || IsBadReadPtr(ti, 0x68)) {
+        return nullptr;
+    }
+
+    const auto name = ti->get_name();
+    return name != nullptr && !IsBadReadPtr(name, 1) && name[0] != '\0' ? name : nullptr;
+}
+
+// Runs on the game thread once the game is up (from on_pre_application_entry, with api_runtime_tests).
+void regression_retype_tests() {
+    auto& S = g_regression;
+    const auto& api = API::get();
+    const auto tdb = api->tdb();
+
+    // The detection logs one "[REType layout] Detected ..." line, or "[REType layout] Detection failed ..." when it
+    // falls back to the game-id table.
+    {
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::ifstream log{std::filesystem::path{exe}.parent_path() / "re2_framework_log.txt"};
+        std::string line, detected, failed;
+
+        while (std::getline(log, line)) {
+            const auto at = line.find("[REType layout] ");
+            if (at == std::string::npos) continue;
+            if (line.find("Detection failed", at) != std::string::npos) {
+                if (failed.empty()) failed = line.substr(at, 300);
+            } else if (line.find("Detected", at) != std::string::npos) {
+                if (detected.empty()) detected = line.substr(at, 300);
+            }
+        }
+
+        S.record(RETYPE_LOGGED, log.is_open() && failed.empty() && !detected.empty(),
+            !log.is_open() ? "re2_framework_log.txt not readable" : !failed.empty() ? failed : !detected.empty() ? detected
+            : "no \"[REType layout] Detected\" line in re2_framework_log.txt");
+    }
+
+    std::string wrong{};
+    int checked = 0;
+
+    // System.Object's type info is the engine's via.clr.ManagedObject (its classInfo points back at System.Object; seen
+    // in the MH Wilds beta and release): its name is not System.Object's, so only the others' names are compared.
+    for (const auto name : {"System.Object", "System.String", "via.Component", "via.Transform", "via.GameObject"}) {
+        const auto td = tdb->find_type(name);
+        const auto ti = td != nullptr ? td->get_type_info() : nullptr;
+        const auto ti_name = type_info_name(ti);
+        const bool own_name = std::string_view{name} != "System.Object";
+
+        if (ti_name == nullptr || (own_name && std::string_view{ti_name} != name)) {
+            wrong += fmt("%s: type definition %p has no readable type info%s (%p %s); ", name, td,
+                own_name ? " of that name" : "", ti, ti_name != nullptr ? ti_name : "");
+            continue;
+        }
+
+        if (const auto back = ti->get_type_definition(); back != td) {
+            wrong += fmt("%s: classInfo %p, type definition %p; ", name, back, td);
+        }
+
+        ++checked;
+    }
+
+    const bool classinfo_ok = wrong.empty();
+    S.record(RETYPE_CLASSINFO, classinfo_ok, classinfo_ok ? fmt("%d types", checked) : wrong);
+
+    // Every type info in the chain is named; those the TDB has a definition for point back at it. The chain passes
+    // System.Object's type info (via.clr.ManagedObject) on the way to the root.
+    const auto object_t = tdb->find_type("System.Object");
+    const auto object_ti = object_t != nullptr ? object_t->get_type_info() : nullptr;
+    const auto transform_t = tdb->find_type("via.Transform");
+    auto ti = transform_t != nullptr ? transform_t->get_type_info() : nullptr;
+    std::vector<std::string> chain{};
+    std::string why = ti == nullptr ? "via.Transform has no type info" : "";
+    bool ended = false, reached_object = false;
+
+    for (int i = 0; i < 32 && why.empty(); ++i) {
+        const auto name = type_info_name(ti);
+        if (name == nullptr) {
+            why = fmt("element %d (%p) is not a named type info", i, ti);
+            break;
+        }
+
+        chain.push_back(name);
+        reached_object = reached_object || (object_ti != nullptr && ti == object_ti);
+
+        if (const auto td = tdb->find_type(name); td != nullptr && td->get_type_info() == ti && ti->get_type_definition() != td) {
+            why = fmt("%s: classInfo %p, type definition %p", name, ti->get_type_definition(), td);
+            break;
+        }
+
+        const auto parent = ti->get_parent();
+        if (parent == nullptr) {
+            ended = true;
+            break;
+        }
+        if (parent == ti) {
+            why = fmt("%s is its own parent", name);
+            break;
+        }
+        ti = parent;
+    }
+
+    std::string joined{};
+    for (const auto& n : chain) joined += (joined.empty() ? "" : " -> ") + n;
+    if (why.empty() && !ended) why = "no null parent within 32 types";
+    if (why.empty() && (chain.size() < 2 || chain[1] != "via.Component")) why = "via.Component is not via.Transform's parent";
+    if (why.empty() && !reached_object) why = fmt("System.Object's type info (%p) is not in the chain", object_ti);
+
+    const bool super_ok = why.empty();
+    S.record(RETYPE_SUPER, super_ok, super_ok ? joined : why + " (chain: " + joined + ")");
+
+    if (!classinfo_ok || !super_ok) {
+        S.record(RETYPE_DELTATIME, false, "not run: classInfo or super read wrong, so the field walk would read through a wrong pointer");
+        return;
+    }
+
+    const auto desc = transform_t->get_type_info()->get_reflection_property_descriptor("DeltaTime");
+    if (desc == nullptr) {
+        S.record(RETYPE_DELTATIME, false, "no DeltaTime reflection property in via.Transform's chain");
+        return;
+    }
+
+    const auto getter = g_param->sdk->reflection_property->get_getter((REFrameworkReflectionPropertyHandle)desc);
+    const auto scene_manager = api->get_native_singleton("via.SceneManager");
+    const auto scene_manager_t = tdb->find_type("via.SceneManager");
+    const auto get_scene = scene_manager_t != nullptr ? scene_manager_t->find_method("get_CurrentScene") : nullptr;
+    const auto game_object_t = tdb->find_type("via.GameObject");
+    const auto create = game_object_t != nullptr ? game_object_t->find_method("create(System.String, via.Folder)") : nullptr;
+    const auto destroy = game_object_t != nullptr ? game_object_t->find_method("destroy(via.GameObject)") : nullptr;
+
+    if (getter == nullptr || scene_manager == nullptr || get_scene == nullptr || create == nullptr || destroy == nullptr) {
+        S.record(RETYPE_DELTATIME, false, fmt("missing: getter %p, via.SceneManager %p, get_CurrentScene %p, create %p, destroy %p",
+            getter, scene_manager, get_scene, create, destroy));
+        return;
+    }
+
+    const auto scene = (API::ManagedObject*)get_scene->invoke((API::ManagedObject*)scene_manager, std::vector<void*>{}).ptr;
+    const auto folder = scene != nullptr ? (API::ManagedObject*)scene->invoke("get_FirstFolder", {}).ptr : nullptr;
+    const auto go_name = api->create_managed_string_normal("rftest_retype");
+    const auto go = folder != nullptr && go_name != nullptr
+        ? (API::ManagedObject*)create->invoke(nullptr, std::vector<void*>{go_name, folder}).ptr : nullptr;
+
+    if (go == nullptr) {
+        S.record(RETYPE_DELTATIME, false, fmt("could not create a GameObject (scene %p, first folder %p)", scene, folder));
+        return;
+    }
+
+    go->add_ref();
+    const auto transform = (API::ManagedObject*)go->invoke("get_Transform", {}).ptr;
+    float delta = -1.0f;
+
+    if (transform != nullptr) {
+        getter((REFrameworkReflectionPropertyHandle)desc, (REFrameworkManagedObjectHandle)transform, &delta);
+    }
+
+    destroy->invoke(nullptr, std::vector<void*>{go});
+    go->release();
+
+    S.record(RETYPE_DELTATIME, transform != nullptr && std::isfinite(delta) && delta >= 0.0f,
+        transform != nullptr ? fmt("DeltaTime %f", delta) : "the GameObject has no transform");
 }
 
 const char* const REENTRANT_PRESENT = "registering a callback from inside on_present does not deadlock";
@@ -1210,9 +1397,856 @@ void two_states_step() {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: swap chains created for windows that are not the game's
+// ----------------------------------------------------------------------------------------------------------------
+// REFramework hooks IDXGIFactory2::CreateSwapChainForHwnd (D3D12Hook::create_swapchain) in the vtable all DXGI
+// factories share, so the hook sees every swap chain created in the process. Overlays and in-process VR runtimes
+// create swap chains for windows of their own (the Meta XR Simulator: its preview window, inside xrBeginSession).
+// Such a swap chain does not replace the game's: it must not reset REFramework, and the hook must not make its creator
+// wait for REFramework's locks. A swap chain for the game's own window still resets REFramework.
+//
+// The tests create 64x64 swap chains on the game's renderer (the D3D12 command queue or the D3D11 device from the
+// renderer data), on threads of their own, and release them again; "another window" is a hidden window of the
+// plugin's own. Before each creation they check that the factory's CreateSwapChainForHwnd is REFramework's hook, so a
+// game where the hook is not in place fails instead of passing without reaching it.
+//
+// FOREIGN_SWAPCHAIN counts the on_device_reset calls from the creation until FS_PRESENTS_AFTER presents later: none
+// expected, and the presents show that REFramework still presents. It counts the calls from every thread, so a resize
+// by the game within those presents fails it too.
+//
+// The two lock-cycle tests make the deadlock seen with the simulator deterministic: an OpenXR call creates the
+// runtime's window while it holds OpenXR::sync_mtx, while a ResizeBuffers holding the hook's lock waits for sync_mtx
+// in VR::on_device_reset. g_cycle_lock stands in for sync_mtx: while a test runs, the plugin's on_device_reset
+// callback signals that it was entered, then takes g_cycle_lock. Thread A takes g_cycle_lock and starts thread B, which
+// creates a swap chain. Once B is inside the callback (or has finished), A creates its own swap chain for another
+// window, then releases the lock.
+// - SWAPCHAIN_LOCK_CYCLE: B's swap chain is for another window too. If B's creation takes the hook's lock and resets
+//   REFramework, B waits for the lock A holds while A waits for the hook's lock B holds, and so does the render
+//   thread: the game hangs.
+// - SWAPCHAIN_RESET_CYCLE: B's swap chain is for the game's window, so B takes the hook's lock and resets REFramework,
+//   the part the resize plays in the simulator deadlock. B's description has one buffer, which DXGI rejects for a flip
+//   model (DXGI_ERROR_INVALID_CALL), so no second swap chain is made for the game's window. If A's creation waits for
+//   the hook's lock, A and B wait for each other and the game hangs. If B's creation does not reset REFramework, A
+//   goes on because B finished, and the test fails. REFramework hooks D3D12 again after B's reset and must go on
+//   presenting (FS_PRESENTS_AFTER presents).
+// All three are pre-recorded as FAIL and run late, before the Present tests below.
+const char* const FOREIGN_SWAPCHAIN = "creating a swap chain for another window does not reset the device";
+const char* const SWAPCHAIN_LOCK_CYCLE = "creating a swap chain for another window under a lock on_device_reset takes does not deadlock";
+const char* const SWAPCHAIN_RESET_CYCLE = "creating a swap chain for another window under a lock that a reset for the game's window waits for does not deadlock";
+constexpr int FS_PRESENTS_AFTER = 60;     // presents after the creation before the reset count is read
+constexpr int FS_BUDGET_FRAMES = 1800;    // presents for the creating threads to finish
+constexpr DWORD CYCLE_WAIT_MS = 5000;     // thread A's waits for thread B
+constexpr size_t CREATE_SWAPCHAIN_FOR_HWND_SLOT = 15; // the IDXGIFactory2 vtable slot REFramework hooks
+const wchar_t* const FS_WINDOW_CLASS = L"rftest_foreign_swapchain";
+const wchar_t* const FS_WINDOW_TITLE = L"rftest foreign swap chain";
+
+// The swap chain description a test creates with: a valid one, or one with a single buffer, which DXGI rejects for a
+// flip model.
+enum class SwapchainDesc { Valid, RejectedByDxgi };
+
+std::atomic<int> g_device_resets{0};
+thread_local int t_device_resets{0}; // on_device_reset calls on the calling thread
+std::atomic<bool> g_reset_cb_registered{false}; // on_device_reset(on_device_reset_counted) succeeded in initialize
+
+std::mutex g_cycle_lock;
+std::atomic<bool> g_cycle_armed{false};
+std::atomic<int> g_cycle_entries{0};
+HANDLE g_cycle_entered{}; // manual-reset event: the callback was entered while the cycle test was armed
+
+// The phase-1 tests (below): the thread whose reset runs the test's step, and the step.
+std::atomic<DWORD> g_phase1_thread{0};
+std::atomic<void (*)()> g_phase1_step{nullptr};
+void phase1_on_reset();
+
+void on_device_reset_counted() {
+    ++g_device_resets;
+    ++t_device_resets;
+
+    if (g_cycle_armed) {
+        ++g_cycle_entries;
+        g_param->functions->log_info("[rftest] plugin: on_device_reset during the lock-cycle test (thread %lu): taking the test's lock",
+            GetCurrentThreadId());
+        SetEvent(g_cycle_entered);
+        std::scoped_lock _{g_cycle_lock};
+    }
+
+    if (g_phase1_step != nullptr && g_phase1_thread == GetCurrentThreadId()) {
+        phase1_on_reset();
+    }
+}
+
+// The module an address lies in, or nullptr when it lies in none (heap memory, for one).
+HMODULE module_of(const void* address) {
+    HMODULE module{};
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)address,
+        &module) ? module : nullptr;
+}
+
+// Whether CreateSwapChainForHwnd in the factory's vtable is REFramework's hook: it lies in REFramework's module, the
+// one the plugin functions come from.
+bool factory_hooked(IDXGIFactory2* factory) {
+    const auto hook_module = module_of((*(void***)factory)[CREATE_SWAPCHAIN_FOR_HWND_SLOT]);
+    return hook_module != nullptr && hook_module == module_of((const void*)g_param->functions->log_info);
+}
+
+// Creates a swap chain for wnd on the calling thread, then releases it, or hands it to *keep if keep is given.
+// Returns the result of CreateSwapChainForHwnd, or of the step before it that failed (named in step).
+HRESULT create_swapchain_for(HWND wnd, SwapchainDesc kind, const char*& step, IDXGISwapChain1** keep = nullptr) {
+    const auto rd = g_param->renderer_data;
+    const auto device = (IUnknown*)(rd->renderer_type == REFRAMEWORK_RENDERER_D3D12 ? rd->command_queue : rd->device);
+
+    if (device == nullptr) {
+        step = "renderer data: no command queue / device";
+        return E_POINTER;
+    }
+
+    IDXGIFactory2* factory{};
+    auto hr = CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void**)&factory);
+
+    if (FAILED(hr)) {
+        step = "CreateDXGIFactory1";
+        return hr;
+    }
+
+    if (!factory_hooked(factory)) {
+        step = "the factory's CreateSwapChainForHwnd is not REFramework's hook";
+        factory->Release();
+        return E_FAIL;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = 64;
+    desc.Height = 64;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = kind == SwapchainDesc::Valid ? 2 : 1; // a flip model needs at least 2
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    IDXGISwapChain1* swapchain{};
+    step = "CreateSwapChainForHwnd";
+    hr = factory->CreateSwapChainForHwnd(device, wnd, &desc, nullptr, nullptr, &swapchain);
+
+    if (swapchain != nullptr) {
+        if (keep != nullptr) {
+            *keep = swapchain;
+        } else {
+            swapchain->Release();
+        }
+    }
+
+    factory->Release();
+    return hr;
+}
+
+// A new hidden window of the plugin's own, created on (and owned by) the calling thread, or nullptr.
+HWND create_test_window(const wchar_t* title) {
+    static std::once_flag registered;
+    std::call_once(registered, [] {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = FS_WINDOW_CLASS;
+        RegisterClassExW(&wc);
+    });
+
+    return CreateWindowExW(0, FS_WINDOW_CLASS, title, WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr,
+        GetModuleHandleW(nullptr), nullptr);
+}
+
+// Creates a swap chain for a new hidden window on the calling thread, then releases both. Returns as
+// create_swapchain_for does, or the result of CreateWindowExW.
+HRESULT create_foreign_swapchain(const char*& step) {
+    const auto wnd = create_test_window(FS_WINDOW_TITLE);
+
+    if (wnd == nullptr) {
+        step = "CreateWindowExW";
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    const auto hr = create_swapchain_for(wnd, SwapchainDesc::Valid, step);
+    DestroyWindow(wnd);
+    return hr;
+}
+
+struct ForeignSwapchainTest {
+    int resets_before{0};
+    int done_frame{-1}; // the stage frame at which the creating thread was seen finished
+    const char* step{};
+    HRESULT hr{E_PENDING};
+};
+ForeignSwapchainTest g_fs{};
+std::atomic<bool> g_fs_done{false};
+
+void fs_start() {
+    g_fs.resets_before = g_device_resets;
+    CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        g_fs.hr = create_foreign_swapchain(g_fs.step);
+        g_fs_done = true;
+        return 0;
+    }, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool fs_step(int stage_frame) {
+    if (!g_fs_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(FOREIGN_SWAPCHAIN, false, fmt("the creating thread did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (g_fs.done_frame < 0) {
+        g_fs.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - g_fs.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    const auto resets = g_device_resets - g_fs.resets_before;
+    g_regression.record(FOREIGN_SWAPCHAIN, g_reset_cb_registered && g_fs.hr == S_OK && resets == 0,
+        fmt("%s 0x%08lX; on_device_reset called %d times; %d presents after it%s", g_fs.step, (unsigned long)g_fs.hr, resets, presents,
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    return true;
+}
+
+// Why thread A went on to create its swap chain.
+enum class CycleWake { NotWaited, CallbackEntered, BFinished, TimedOut };
+
+const char* to_string(CycleWake w) {
+    switch (w) {
+    case CycleWake::CallbackEntered: return "on_device_reset was entered";
+    case CycleWake::BFinished: return "thread B finished";
+    case CycleWake::TimedOut: return "it timed out waiting for thread B";
+    default: return "thread B could not be started";
+    }
+}
+
+struct SwapchainCycleTest {
+    const char* step_a{};
+    const char* step_b{};
+    HRESULT hr_a{E_PENDING};
+    HRESULT hr_b{E_PENDING};
+    CycleWake woke{CycleWake::NotWaited};
+    bool b_finished{false};
+};
+SwapchainCycleTest g_cycle{};
+std::atomic<bool> g_cycle_done{false};
+
+DWORD WINAPI cycle_thread_b(LPVOID) {
+    g_cycle.hr_b = create_foreign_swapchain(g_cycle.step_b);
+    return 0;
+}
+
+DWORD WINAPI cycle_thread_a(LPVOID) {
+    auto& t = g_cycle;
+    std::unique_lock lock{g_cycle_lock};
+    const auto b = CreateThread(nullptr, 0, cycle_thread_b, nullptr, 0, nullptr);
+
+    if (b != nullptr) {
+        const HANDLE events[] = {g_cycle_entered, b};
+        const auto r = WaitForMultipleObjects(2, events, FALSE, CYCLE_WAIT_MS);
+        t.woke = r == WAIT_OBJECT_0 ? CycleWake::CallbackEntered : r == WAIT_OBJECT_0 + 1 ? CycleWake::BFinished : CycleWake::TimedOut;
+        g_param->functions->log_info("[rftest] plugin: lock-cycle test: thread A (%lu) goes on because %s and creates its swap chain",
+            GetCurrentThreadId(), to_string(t.woke));
+    }
+
+    t.hr_a = create_foreign_swapchain(t.step_a);
+    lock.unlock();
+
+    if (b != nullptr) {
+        t.b_finished = WaitForSingleObject(b, CYCLE_WAIT_MS) == WAIT_OBJECT_0;
+        CloseHandle(b);
+    }
+
+    g_cycle_armed = false;
+    g_cycle_done = true;
+    return 0;
+}
+
+void cycle_start() {
+    g_cycle_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_cycle_armed = true;
+    CreateThread(nullptr, 0, cycle_thread_a, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool cycle_step(int stage_frame) {
+    if (!g_cycle_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(SWAPCHAIN_LOCK_CYCLE, false, fmt("the threads did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    const auto& t = g_cycle;
+    g_regression.record(SWAPCHAIN_LOCK_CYCLE, g_reset_cb_registered && t.hr_a == S_OK && t.hr_b == S_OK && t.b_finished &&
+        (t.woke == CycleWake::CallbackEntered || t.woke == CycleWake::BFinished),
+        fmt("thread B: %s 0x%08lX, %s; thread A went on because %s: %s 0x%08lX; on_device_reset entered %d times during the test%s",
+            t.step_b ? t.step_b : "(none)", (unsigned long)t.hr_b, t.b_finished ? "finished" : "did not finish", to_string(t.woke),
+            t.step_a ? t.step_a : "(none)", (unsigned long)t.hr_a, g_cycle_entries.load(),
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_cycle_entered);
+    return true;
+}
+
+struct SwapchainResetCycleTest {
+    HWND game_wnd{};      // OutputWindow of the renderer data's swap chain
+    const char* step_a{};
+    const char* step_b{};
+    HRESULT hr_a{E_PENDING};
+    HRESULT hr_b{E_PENDING};
+    int b_resets{0};      // on_device_reset calls on thread B
+    int entries_before{0};
+    CycleWake woke{CycleWake::NotWaited};
+    bool b_finished{false};
+    int done_frame{-1};   // the stage frame at which both threads were seen finished
+};
+SwapchainResetCycleTest g_reset_cycle{};
+std::atomic<bool> g_reset_cycle_done{false};
+
+DWORD WINAPI reset_cycle_thread_b(LPVOID) {
+    auto& t = g_reset_cycle;
+
+    if (t.game_wnd == nullptr) {
+        t.step_b = "the game's window from the renderer data's swap chain";
+        t.hr_b = E_POINTER;
+        return 0;
+    }
+
+    t.hr_b = create_swapchain_for(t.game_wnd, SwapchainDesc::RejectedByDxgi, t.step_b);
+    t.b_resets = t_device_resets;
+    return 0;
+}
+
+DWORD WINAPI reset_cycle_thread_a(LPVOID) {
+    auto& t = g_reset_cycle;
+    std::unique_lock lock{g_cycle_lock};
+    const auto b = CreateThread(nullptr, 0, reset_cycle_thread_b, nullptr, 0, nullptr);
+
+    if (b != nullptr) {
+        const HANDLE events[] = {g_cycle_entered, b};
+        const auto r = WaitForMultipleObjects(2, events, FALSE, CYCLE_WAIT_MS);
+        t.woke = r == WAIT_OBJECT_0 ? CycleWake::CallbackEntered : r == WAIT_OBJECT_0 + 1 ? CycleWake::BFinished : CycleWake::TimedOut;
+        g_param->functions->log_info("[rftest] plugin: reset-cycle test: thread A (%lu) goes on because %s and creates its swap chain",
+            GetCurrentThreadId(), to_string(t.woke));
+    }
+
+    t.hr_a = create_foreign_swapchain(t.step_a);
+    lock.unlock();
+
+    if (b != nullptr) {
+        t.b_finished = WaitForSingleObject(b, CYCLE_WAIT_MS) == WAIT_OBJECT_0;
+        CloseHandle(b);
+    }
+
+    g_cycle_armed = false;
+    g_reset_cycle_done = true;
+    return 0;
+}
+
+// Called from on_present: reads the game's window there, where the renderer data is current.
+void reset_cycle_start() {
+    auto& t = g_reset_cycle;
+    const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+    DXGI_SWAP_CHAIN_DESC desc{};
+
+    if (swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&desc))) {
+        t.game_wnd = desc.OutputWindow;
+    }
+
+    t.entries_before = g_cycle_entries;
+    g_cycle_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_cycle_armed = true;
+    CreateThread(nullptr, 0, reset_cycle_thread_a, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool reset_cycle_step(int stage_frame) {
+    auto& t = g_reset_cycle;
+
+    if (!g_reset_cycle_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(SWAPCHAIN_RESET_CYCLE, false, fmt("the threads did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (t.done_frame < 0) {
+        t.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - t.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    g_regression.record(SWAPCHAIN_RESET_CYCLE, g_reset_cb_registered && t.hr_b == DXGI_ERROR_INVALID_CALL && t.b_resets == 1 &&
+        t.b_finished && t.woke == CycleWake::CallbackEntered && t.hr_a == S_OK,
+        fmt("thread B (the game's window %p): %s 0x%08lX, on_device_reset called %d times on it, %s; thread A went on because %s: "
+            "%s 0x%08lX; on_device_reset entered %d times during the test; %d presents after it%s",
+            (void*)t.game_wnd, t.step_b ? t.step_b : "(none)", (unsigned long)t.hr_b, t.b_resets, t.b_finished ? "finished" : "did not finish",
+            to_string(t.woke), t.step_a ? t.step_a : "(none)", (unsigned long)t.hr_a, g_cycle_entries.load() - t.entries_before, presents,
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_cycle_entered);
+    return true;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// plugin_regression: Presents of swap chains for windows that are not the game's, in REFramework's phase 1
+// ----------------------------------------------------------------------------------------------------------------
+// D3D12Hook hooks Present in two phases. When it hooks D3D12 it replaces Present in the vtable that every swap chain
+// of the class shares (phase 1), so every swap chain's Present reaches it. The first Present of a window it does not
+// filter makes that swap chain REFramework's: the swap chain gets a hooked copy of the vtable of its own and the shared
+// vtable is restored (phase 2). From then on only that swap chain's Presents reach REFramework. So a swap chain for
+// another window reaches the Present hook only in phase 1: after REFramework hooked D3D12, until the game's next Present.
+//
+// These tests make phase 1 last while thread B holds REFramework's hook lock. B creates a swap chain for the game's
+// window with the description DXGI rejects (as SWAPCHAIN_RESET_CYCLE does), so REFramework takes its hook lock and
+// resets. B's on_device_reset callback creates a second one for the game's window, nested (the lock is recursive):
+// REFramework resets again, removes its hooks and hooks D3D12 again, which is phase 1. The game's next Present waits for
+// the lock B holds, so phase 1 lasts while the callback runs the test's step. When B's first creation goes on,
+// REFramework hooks D3D12 again, takes the game's swap chain back at its next Present and must go on presenting
+// (FS_PRESENTS_AFTER presents). The tests read phase 1 off the game's swap chain (the renderer data's): its vtable is
+// its class's again, in a module image (REFramework's copy is heap memory), and that vtable's Present lies in
+// REFramework's module.
+//
+// WINDOW_FILTER_LATE: REFramework filters windows whose title contains "PimaxXR" (an in-process VR runtime's window).
+// It classifies a window on a thread of its own after the first Present it sees from it, and filters the window until
+// then. B creates such a window long after the game's, Presents its swap chain once, waits WF_CLASSIFY_MS (dispatching
+// messages, as a window's thread normally does) and Presents again. If REFramework takes that swap chain, phase 1 has
+// ended (the shared vtable's Present is no longer REFramework's) and the test fails. Either way the reset after B's step
+// gives REFramework the game's swap chain back; B keeps its window and swap chain until REFramework presents again.
+//
+// WINDOW_FILTER_NO_MESSAGES: the same with another such window, but B does not dispatch messages while it waits: it
+// Presents the swap chain every WF_PRESENT_EVERY_MS instead, as a runtime's render loop presenting a window its thread
+// owns would. Reading the title with GetWindowText sends the window a message and waits for B to dispatch it; if
+// REFramework's classification does that while holding the lock its Present hook takes to look the window up, B and
+// the classification wait for each other and the game hangs. The classification must read the title without a message
+// to the window's thread (InternalGetWindowText).
+//
+// What the two WINDOW_FILTER tests pin depends on the build. The Present hook passes every window that is not the
+// game's to the original before its lock and before the filter (the fix PRESENT_CYCLE pins), and REFramework knows the
+// game's window long before these tests run. With that check, B's windows never reach the filter: the two tests then
+// only show that REFramework does not take another window's swap chain in phase 1. They pin the filter itself (its
+// thread keeps classifying, and it reads titles without a message to the window's thread) only on builds without
+// that check. The filter still decides for windows presented before the game's window is known, and in D3D11.
+//
+// PRESENT_CYCLE: thread A holds g_cycle_lock and Presents a swap chain for a window of its own while B, in its
+// callback, waits for g_cycle_lock and holds REFramework's hook lock: an in-process OpenXR runtime presenting its
+// preview window while it holds OpenXR::sync_mtx, against a reset that waits for sync_mtx in VR::on_device_reset. If
+// A's Present waits for the hook lock, A and B wait for each other and the game hangs. A Presents
+// PC_PHASE1_PRESENTS times, PC_PRESENT_GAP_MS apart, as a runtime presents every frame: the first Present of a window
+// REFramework has not seen is always filtered, so a fix that only moved the window filter before the lock would pass
+// one Present and hang on the next (the filter has classified the window by then). A Presents the same swap chain once
+// before the test, in phase 2, where REFramework's hook is not on its path. Each Present in phase 1 must return the
+// same result and move the swap chain's present count (GetLastPresentCount) by exactly one, as that one did, so a
+// hook that drops the Present fails.
+//
+// All three are pre-recorded as FAIL and run last, in that order.
+const char* const WINDOW_FILTER_LATE = "a window with a VR runtime's title that REFramework first sees late is filtered: its swap chain does not become REFramework's";
+const char* const WINDOW_FILTER_NO_MESSAGES = "a window with a VR runtime's title whose thread presents it without dispatching messages is filtered without a deadlock";
+const char* const PRESENT_CYCLE = "presenting a swap chain for another window under a lock that a reset for the game's window waits for does not deadlock";
+constexpr size_t PRESENT_SLOT = 8;          // the IDXGISwapChain vtable slot REFramework hooks
+constexpr DWORD WF_CLASSIFY_MS = 2500;      // between B's two Presents: many runs of the filter's thread (every 100 ms),
+                                            // and longer than the 2 s it filters a window that still waits for one
+constexpr DWORD WF_PRESENT_EVERY_MS = 10;   // WINDOW_FILTER_NO_MESSAGES: B's Presents meanwhile
+constexpr DWORD WF_KEEP_MS = 60000;         // at most this long B keeps its window for REFramework to present again
+constexpr int PC_PHASE1_PRESENTS = 2;       // PRESENT_CYCLE: A's Presents in phase 1
+constexpr DWORD PC_PRESENT_GAP_MS = 500;    // between them: several runs of the filter's thread (every 100 ms)
+
+// What thread B does between its two Presents.
+enum class WfWait { Dispatching, PresentingWithoutDispatching };
+
+// Whether a Present on any swap chain of swapchain's class reaches REFramework's hook (its phase 1): the swap chain's
+// vtable is its class's, in a module image, and that vtable's Present lies in REFramework's module.
+bool present_hooked_for_class(IUnknown* swapchain) {
+    if (swapchain == nullptr) {
+        return false;
+    }
+
+    const auto vtable = *(void***)swapchain;
+    return module_of(vtable) != nullptr && module_of(vtable[PRESENT_SLOT]) == module_of((const void*)g_param->functions->log_info);
+}
+
+// Waits until event (if given) is set or ms have passed, dispatching the calling thread's messages meanwhile. Returns
+// whether the event was set.
+bool wait_dispatching(HANDLE event, DWORD ms) {
+    const auto end = GetTickCount64() + ms;
+
+    for (;;) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+
+        const auto now = GetTickCount64();
+        if (now >= end) {
+            return false;
+        }
+
+        const auto r = MsgWaitForMultipleObjects(event != nullptr ? 1 : 0, event != nullptr ? &event : nullptr, FALSE, (DWORD)(end - now), QS_ALLINPUT);
+        if (event != nullptr && r == WAIT_OBJECT_0) {
+            return true;
+        }
+    }
+}
+
+struct Phase1Run {
+    IUnknown* game_swapchain{}; // the renderer data's swap chain
+    HWND game_wnd{};            // its OutputWindow
+    const char* step_outer{};
+    const char* step_nested{};
+    HRESULT hr_outer{E_PENDING};
+    HRESULT hr_nested{E_PENDING};
+    bool step_ran{false};
+    bool phase1{false};         // REFramework was in phase 1 after the nested creation
+    int b_resets{0};            // on_device_reset calls on thread B
+};
+Phase1Run g_phase1{};
+thread_local bool t_phase1_nested{false};
+
+// Called from on_present: reads the game's swap chain there, where the renderer data is current.
+void phase1_prepare() {
+    g_phase1 = {};
+    const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+    DXGI_SWAP_CHAIN_DESC desc{};
+
+    if (swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&desc))) {
+        g_phase1.game_swapchain = swapchain;
+        g_phase1.game_wnd = desc.OutputWindow;
+    }
+}
+
+// On thread B: creates the swap chain for the game's window whose reset runs step in phase 1.
+void phase1_run(void (*step)()) {
+    auto& p = g_phase1;
+
+    if (p.game_wnd == nullptr) {
+        p.step_outer = "the game's window from the renderer data's swap chain";
+        p.hr_outer = E_POINTER;
+        return;
+    }
+
+    g_phase1_thread = GetCurrentThreadId();
+    g_phase1_step = step;
+    p.hr_outer = create_swapchain_for(p.game_wnd, SwapchainDesc::RejectedByDxgi, p.step_outer);
+    g_phase1_step = nullptr;
+    g_phase1_thread = 0;
+    p.b_resets = t_device_resets;
+}
+
+// B's on_device_reset callback: the reset of B's creation creates the nested swap chain, then runs the step; the
+// nested creation's reset comes back here and does nothing more.
+void phase1_on_reset() {
+    const auto step = g_phase1_step.load();
+
+    if (step == nullptr || t_phase1_nested) {
+        return;
+    }
+
+    auto& p = g_phase1;
+    t_phase1_nested = true;
+    p.hr_nested = create_swapchain_for(p.game_wnd, SwapchainDesc::RejectedByDxgi, p.step_nested);
+    p.phase1 = present_hooked_for_class(p.game_swapchain);
+    p.step_ran = true;
+    step();
+    t_phase1_nested = false;
+}
+
+bool phase1_ok() {
+    const auto& p = g_phase1;
+    return p.hr_outer == DXGI_ERROR_INVALID_CALL && p.hr_nested == DXGI_ERROR_INVALID_CALL && p.b_resets == 2 && p.step_ran && p.phase1;
+}
+
+std::string phase1_detail() {
+    const auto& p = g_phase1;
+    return fmt("thread B (the game's window %p): %s 0x%08lX, nested %s 0x%08lX, on_device_reset called %d times on it, phase 1 in "
+        "its callback: %s", (void*)p.game_wnd, p.step_outer ? p.step_outer : "(none)", (unsigned long)p.hr_outer,
+        p.step_nested ? p.step_nested : "(none)", (unsigned long)p.hr_nested, p.b_resets, !p.step_ran ? "not reached" : p.phase1 ? "yes" : "no");
+}
+
+struct WindowFilterTest {
+    const char* name;             // the test
+    const wchar_t* title;         // B's window's
+    WfWait wait;
+    IDXGISwapChain1* swapchain{};
+    const char* step{};
+    HRESULT hr_create{E_PENDING};
+    HRESULT hr_present1{E_PENDING};
+    HRESULT hr_present2{E_PENDING};
+    bool phase1_after1{false};
+    bool phase1_after2{false};
+    int done_frame{-1};           // the stage frame at which B's creation for the game's window was seen returned
+};
+WindowFilterTest g_wf_late{WINDOW_FILTER_LATE, L"rftest PimaxXR stand-in", WfWait::Dispatching};
+WindowFilterTest g_wf_no_messages{WINDOW_FILTER_NO_MESSAGES, L"rftest PimaxXR stand-in without messages", WfWait::PresentingWithoutDispatching};
+WindowFilterTest* g_wf{};         // the one running
+HANDLE g_wf_release{};            // manual-reset event: REFramework presents again, B may release its window
+std::atomic<bool> g_wf_returned{false};
+std::atomic<bool> g_wf_done{false};
+
+// Thread B's step, in phase 1.
+void wf_step() {
+    auto& t = *g_wf;
+    t.hr_present1 = t.swapchain->Present(0, 0);
+    t.phase1_after1 = present_hooked_for_class(g_phase1.game_swapchain);
+
+    if (t.wait == WfWait::Dispatching) {
+        wait_dispatching(nullptr, WF_CLASSIFY_MS);
+    } else {
+        for (const auto end = GetTickCount64() + WF_CLASSIFY_MS; GetTickCount64() < end;) {
+            t.swapchain->Present(0, 0);
+            Sleep(WF_PRESENT_EVERY_MS);
+        }
+    }
+
+    t.hr_present2 = t.swapchain->Present(0, 0);
+    t.phase1_after2 = present_hooked_for_class(g_phase1.game_swapchain);
+}
+
+DWORD WINAPI wf_thread_b(LPVOID) {
+    auto& t = *g_wf;
+    const auto wnd = create_test_window(t.title);
+
+    if (wnd == nullptr) {
+        t.step = "CreateWindowExW";
+        t.hr_create = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        t.hr_create = create_swapchain_for(wnd, SwapchainDesc::Valid, t.step, &t.swapchain);
+    }
+
+    if (t.swapchain != nullptr) {
+        phase1_run(wf_step);
+    }
+
+    g_wf_returned = true;
+
+    // A build that took the swap chain uses it and the window until REFramework takes the game's swap chain back.
+    wait_dispatching(g_wf_release, WF_KEEP_MS);
+
+    if (t.swapchain != nullptr) {
+        t.swapchain->Release();
+    }
+
+    if (wnd != nullptr) {
+        DestroyWindow(wnd);
+    }
+
+    g_wf_done = true;
+    return 0;
+}
+
+void wf_start(WindowFilterTest& test) {
+    phase1_prepare();
+    g_wf = &test;
+    g_wf_returned = false;
+    g_wf_done = false;
+    g_wf_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CreateThread(nullptr, 0, wf_thread_b, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool wf_present_step(int stage_frame) {
+    auto& t = *g_wf;
+
+    if (!g_wf_returned) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(t.name, false, fmt("thread B did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (t.done_frame < 0) {
+        t.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - t.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    SetEvent(g_wf_release);
+
+    if (!g_wf_done) {
+        if (presents > FS_BUDGET_FRAMES) {
+            g_regression.record(t.name, false, fmt("thread B did not release its window within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    g_regression.record(t.name, g_reset_cb_registered && phase1_ok() && t.hr_create == S_OK && t.phase1_after2,
+        fmt("%s; the window \"%ls\": %s 0x%08lX; Present 0x%08lX, phase 1 after it: %s; Present %lu ms later (%s meanwhile) "
+            "0x%08lX, phase 1 after it: %s; %d presents after it%s",
+            phase1_detail().c_str(), t.title, t.step ? t.step : "(none)", (unsigned long)t.hr_create, (unsigned long)t.hr_present1,
+            t.phase1_after1 ? "yes" : "no", (unsigned long)WF_CLASSIFY_MS,
+            t.wait == WfWait::Dispatching ? "dispatching messages" : "presenting without dispatching messages", (unsigned long)t.hr_present2,
+            t.phase1_after2 ? "yes" : "no (REFramework took its swap chain)", presents,
+            g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_wf_release);
+    return true;
+}
+
+// One Present of thread A's swap chain: its result and how far it moved the swap chain's present count.
+struct CountedPresent {
+    HRESULT hr{E_PENDING};
+    UINT counted{0}; // GetLastPresentCount after minus before: 1 if the Present reached DXGI
+};
+
+CountedPresent present_counted(IDXGISwapChain1* swapchain) {
+    CountedPresent p{};
+    UINT before{}, after{};
+    swapchain->GetLastPresentCount(&before);
+    p.hr = swapchain->Present(0, 0);
+    swapchain->GetLastPresentCount(&after);
+    p.counted = after - before;
+    return p;
+}
+
+struct PresentCycleTest {
+    const char* step_a{};
+    HRESULT hr_create{E_PENDING};
+    CountedPresent control{};                  // A's Present before the test, in phase 2
+    CountedPresent cycle[PC_PHASE1_PRESENTS]{}; // A's Presents while B waits in its callback
+    bool phase1_at_present{false};
+    CycleWake woke{CycleWake::NotWaited};
+    bool b_finished{false};
+    int done_frame{-1};            // the stage frame at which both threads were seen finished
+};
+PresentCycleTest g_pc{};
+std::atomic<bool> g_pc_done{false};
+
+// Thread B's step, in phase 1.
+void pc_step() {
+    g_param->functions->log_info("[rftest] plugin: present-cycle test: thread B (%lu) in on_device_reset, phase 1: %d; taking the test's lock",
+        GetCurrentThreadId(), (int)g_phase1.phase1);
+    SetEvent(g_cycle_entered);
+    std::scoped_lock _{g_cycle_lock};
+}
+
+DWORD WINAPI pc_thread_b(LPVOID) {
+    phase1_run(pc_step);
+    return 0;
+}
+
+DWORD WINAPI pc_thread_a(LPVOID) {
+    auto& t = g_pc;
+    IDXGISwapChain1* swapchain{};
+    const auto wnd = create_test_window(FS_WINDOW_TITLE);
+
+    if (wnd == nullptr) {
+        t.step_a = "CreateWindowExW";
+        t.hr_create = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+        t.hr_create = create_swapchain_for(wnd, SwapchainDesc::Valid, t.step_a, &swapchain);
+    }
+
+    if (swapchain != nullptr) {
+        t.control = present_counted(swapchain);
+    }
+
+    std::unique_lock lock{g_cycle_lock};
+    const auto b = CreateThread(nullptr, 0, pc_thread_b, nullptr, 0, nullptr);
+
+    if (b != nullptr) {
+        const HANDLE events[] = {g_cycle_entered, b};
+        const auto r = WaitForMultipleObjects(2, events, FALSE, CYCLE_WAIT_MS);
+        t.woke = r == WAIT_OBJECT_0 ? CycleWake::CallbackEntered : r == WAIT_OBJECT_0 + 1 ? CycleWake::BFinished : CycleWake::TimedOut;
+        g_param->functions->log_info("[rftest] plugin: present-cycle test: thread A (%lu) goes on because %s and presents its swap chain",
+            GetCurrentThreadId(), to_string(t.woke));
+    }
+
+    t.phase1_at_present = present_hooked_for_class(g_phase1.game_swapchain);
+
+    if (swapchain != nullptr) {
+        for (auto i = 0; i < PC_PHASE1_PRESENTS; ++i) {
+            if (i > 0) {
+                wait_dispatching(nullptr, PC_PRESENT_GAP_MS);
+            }
+
+            t.cycle[i] = present_counted(swapchain);
+        }
+    }
+
+    lock.unlock();
+
+    if (b != nullptr) {
+        t.b_finished = WaitForSingleObject(b, CYCLE_WAIT_MS) == WAIT_OBJECT_0;
+        CloseHandle(b);
+    }
+
+    if (swapchain != nullptr) {
+        swapchain->Release();
+    }
+
+    if (wnd != nullptr) {
+        DestroyWindow(wnd);
+    }
+
+    g_pc_done = true;
+    return 0;
+}
+
+void pc_start() {
+    phase1_prepare();
+    g_cycle_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CreateThread(nullptr, 0, pc_thread_a, nullptr, 0, nullptr);
+}
+
+// Called from on_present with the presents since the test started, until it returns true (the result is recorded).
+bool pc_present_step(int stage_frame) {
+    auto& t = g_pc;
+
+    if (!g_pc_done) {
+        if (stage_frame > FS_BUDGET_FRAMES) {
+            g_regression.record(PRESENT_CYCLE, false, fmt("the threads did not finish within %d presents", FS_BUDGET_FRAMES));
+            return true;
+        }
+        return false;
+    }
+
+    if (t.done_frame < 0) {
+        t.done_frame = stage_frame;
+    }
+
+    const auto presents = stage_frame - t.done_frame;
+    if (presents < FS_PRESENTS_AFTER) {
+        return false;
+    }
+
+    // Every Present returns what A's Present returned before the test and reaches DXGI exactly once.
+    auto presents_ok = SUCCEEDED(t.control.hr) && t.control.counted == 1;
+    std::string cycle_detail{};
+
+    for (const auto& p : t.cycle) {
+        presents_ok = presents_ok && p.hr == t.control.hr && p.counted == 1;
+        cycle_detail += fmt("%s0x%08lX (counted %u)", cycle_detail.empty() ? "" : ", ", (unsigned long)p.hr, p.counted);
+    }
+
+    g_regression.record(PRESENT_CYCLE, g_reset_cb_registered && phase1_ok() && t.woke == CycleWake::CallbackEntered &&
+        t.phase1_at_present && t.hr_create == S_OK && presents_ok && t.b_finished,
+        fmt("%s, %s; thread A went on because %s; its window's swap chain: %s 0x%08lX; Present before the test 0x%08lX "
+            "(counted %u), then %d in phase 1 (%s), %lu ms apart: %s; %d presents after it%s",
+            phase1_detail().c_str(), t.b_finished ? "finished" : "did not finish", to_string(t.woke), t.step_a ? t.step_a : "(none)",
+            (unsigned long)t.hr_create, (unsigned long)t.control.hr, t.control.counted, PC_PHASE1_PRESENTS,
+            t.phase1_at_present ? "yes" : "no", (unsigned long)PC_PRESENT_GAP_MS, cycle_detail.c_str(),
+            presents, g_reset_cb_registered ? "" : "; registering the on_device_reset callback failed"));
+    CloseHandle(g_cycle_entered);
+    return true;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // Callbacks and the test schedule
 // ----------------------------------------------------------------------------------------------------------------
-enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, Done };
+enum class Stage { WaitGame, Runtime, WaitLua, LuaCreated, Present, Finish, TwoStates, ForeignSwapchain, SwapchainCycle, SwapchainResetCycle,
+    WindowFilterLate, WindowFilterNoMessages, PresentCycle, Done };
 std::atomic<Stage> g_stage{Stage::WaitGame};
 std::atomic<int> g_stage_frame{0};
 std::atomic<bool> g_runtime_requested{false};
@@ -1302,6 +2336,64 @@ int rftest_poke(lua_State* L) {
     return 1;
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// rftest_fault_in_engine_call(delegate_address) for the Lua regression test of a call that faults inside an engine
+// frame: points method 0 of a one-method delegate, which REFramework filled for a Lua callback, at engine_call_fault.
+// Returns true, or false and the reason when the delegate doesn't look as expected (one method, its function inside
+// REFramework's module). rftest_engine_call_faults() returns how often engine_call_fault faulted.
+// ----------------------------------------------------------------------------------------------------------------
+std::atomic<int> g_engine_call_faults{0};
+
+// Stands in for managed code the engine runs from native code. The engine's transition (RE4 0xDEBAC0; the same
+// fields in every supported game) raises the thread context's reference count (+0x78) and local frame depth (+0x7C)
+// by one before the managed code runs, calling BeginGlobalFrame first when the count was 0. It is only used with a
+// frame open (count >= 1), so no BeginGlobalFrame; with none it returns without faulting. Then it faults, as managed
+// code reading through null does: the transition's leave half never runs, and REFramework's invoke finds the counts
+// one higher.
+void engine_call_fault(void* ctx, void*) {
+    auto& reference_count = *(volatile int32_t*)((uint8_t*)ctx + 0x78);
+    if (reference_count < 1) {
+        return;
+    }
+    ++reference_count;
+    ++*(volatile int32_t*)((uint8_t*)ctx + 0x7C);
+    ++g_engine_call_faults;
+    *(volatile int32_t*)nullptr = 0;
+}
+
+int rftest_fault_in_engine_call(lua_State* L) {
+    const auto addr = (uintptr_t)luaL_checkinteger(L, 1);
+    // sdk::Delegate (shared/sdk/REDelegate.hpp): the object header (0x10), uint32 num_methods, then the methods
+    // { object, func, method }.
+    const auto num_methods = addr + 0x10, func = addr + 0x20;
+    uint32_t count{};
+    uintptr_t fn{};
+    if (!is_readable(addr, 0x30) || !copy_guarded(num_methods, &count, sizeof(count)) || !copy_guarded(func, &fn, sizeof(fn))) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, "delegate not readable");
+        return 2;
+    }
+    HMODULE fn_module{}, reframework{};
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)fn, &fn_module);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCWSTR)g_param->functions->log_info, &reframework);
+    if (count != 1 || fn_module == nullptr || fn_module != reframework) {
+        lua_pushboolean(L, false);
+        lua_pushstring(L, fmt("num_methods %u, method 0's function %p in module %p (REFramework %p)", count, (void*)fn,
+            (void*)fn_module, (void*)reframework).c_str());
+        return 2;
+    }
+    const auto target = (uintptr_t)&engine_call_fault;
+    lua_pushboolean(L, write_guarded(func, &target, sizeof(target)));
+    lua_pushstring(L, "method 0's function not writable");
+    return 2;
+}
+
+int rftest_engine_call_faults(lua_State* L) {
+    lua_pushinteger(L, g_engine_call_faults.load());
+    return 1;
+}
+
 void on_lua_state_created(lua_State* L) {
     ++g_lua_created;
     // This runs the plugin's own copy of Lua (build.bat compiles dependencies/lua/src) on REFramework's state, and an
@@ -1311,18 +2403,655 @@ void on_lua_state_created(lua_State* L) {
     // checks this at run time.
     lua_register(L, "rftest_peek", rftest_peek);
     lua_register(L, "rftest_poke", rftest_poke);
+    lua_register(L, "rftest_fault_in_engine_call", rftest_fault_in_engine_call);
+    lua_register(L, "rftest_engine_call_faults", rftest_engine_call_faults);
     lua_register(L, "rftest_two_states_request", l_ts_request);
     lua_register(L, "rftest_two_states_begin", l_ts_begin);
     lua_register(L, "rftest_two_states_main", l_ts_main);
 }
 void on_imgui_frame(REFImGuiFrameCbData*) { ++g_imgui_frames; }
 
+// The engine frame state a plugin callback runs in (#1910): the lowest reference count of the calling thread's
+// context (+0x78) and the lowest VM global frame count ([context+0x58]+0x458) seen in the callback, over the run.
+// Application entries and GUI element drawing run outside the engine's update scopes (both 0 in RE2, RE4 and RE9 on
+// master); the #1910 stress (100 engine store/release pairs a frame) from a plugin's application-entry callbacks
+// crashed RE4 on master within 18 s. REFramework opens an engine frame around these dispatches; inside one both
+// counts are at least 1. The Lua twins of these tests check the engine's deferred release itself.
+struct FrameState {
+    std::atomic<int> samples{0};
+    std::atomic<int> min_reference_count{INT32_MAX};
+    std::atomic<int> min_vm_count{INT32_MAX};
+
+    void sample() {
+        auto* ctx = (uint8_t*)g_param->sdk->functions->get_vm_context();
+        if (ctx == nullptr) {
+            return;
+        }
+        int32_t rc{}, count{};
+        uintptr_t vm{};
+        if (!copy_guarded((uintptr_t)ctx + 0x78, &rc, sizeof(rc)) || !copy_guarded((uintptr_t)ctx + 0x58, &vm, sizeof(vm)) ||
+            !is_readable(vm + 0x458, sizeof(count)) || !copy_guarded(vm + 0x458, &count, sizeof(count))) {
+            return;
+        }
+        ++samples;
+        for (auto [slot, v] : {std::pair{&min_reference_count, rc}, std::pair{&min_vm_count, count}}) {
+            auto cur = slot->load();
+            while (v < cur && !slot->compare_exchange_weak(cur, v)) {}
+        }
+    }
+
+    void record(const char* name) {
+        const auto n = samples.load();
+        g_regression.record(name, n > 0 && min_reference_count >= 1 && min_vm_count >= 1,
+            n > 0 ? fmt("%d calls: lowest thread reference count %d, lowest VM global frame count %d", n,
+                min_reference_count.load(), min_vm_count.load()) : std::string{"the callback never ran"});
+    }
+};
+FrameState g_pre_update_frame{}, g_post_update_frame{}, g_gui_draw_frame{}, g_message_frame{};
+
+// ----------------------------------------------------------------------------------------------------------------
+// begin_managed_frame / end_managed_frame (1.17) on a plugin-owned thread (#1910). A thread the game doesn't run holds
+// no engine frame: when no other thread holds one either (the VM's global frame count is 0), the engine destroys an
+// object at its last release at once, while the thread may still allocate from the object's page. The #1910 stress
+// from a plugin's own thread crashed RE4 on master within 17 s, and still did at 38 s with REFramework's callbacks
+// in a frame. The thread here, started once the game runs, checks the API, then makes the Lua suite's engine
+// store/release pair (System.Array.SetValue of a new array into a kept array, then SetValue(null) at that index) on
+// itself: outside a frame (the control: all a plugin thread could do before 1.17) and inside begin/end_managed_frame.
+// As in the Lua suite, a second array in the same page is kept with add_ref, so an immediate release frees nothing
+// else; after the tracked pair the same store/release on a third array there makes two deferred releases (the engine
+// carries them out only from two on). on_present records the results once the thread is done, MANAGED_FRAME_BOUND
+// frames at most.
+// ----------------------------------------------------------------------------------------------------------------
+// The thread context's reference count and local frame depth, its VM, and the VM's global frame count: the fields
+// FrameState reads, the same in every supported game.
+constexpr uintptr_t CONTEXT_REFERENCE_COUNT = 0x78, CONTEXT_LOCAL_FRAME_DEPTH = 0x7C, CONTEXT_VM = 0x58, VM_GLOBAL_FRAME_COUNT = 0x458;
+// An object's reference count (int32) and its slot k in its page (byte; the page starts at object - 16k), as in the
+// Lua suite's engine page tests.
+constexpr uintptr_t OBJECT_REFERENCE_COUNT = 0x8, OBJECT_SLOT = 0xE, PAGE_SLOT_SIZE = 16;
+constexpr int MANAGED_FRAME_BOUND = 1800;
+constexpr DWORD RELEASE_BOUND_MS = 10000;
+
+const char* const MF_EXISTS = "VMContext begin_managed_frame / end_managed_frame exist (1.17)";
+const char* const MF_NESTING = "begin_managed_frame / end_managed_frame on a plugin-owned thread: balanced and nesting-safe";
+const char* const MF_OTHER_CONTEXT = "begin_managed_frame / end_managed_frame refuse another thread's context";
+const char* const MF_SCOPE = "API.hpp ManagedFrame opens a frame for its scope";
+const char* const MF_DEFERRED = "an object the engine releases on a plugin-owned thread inside begin/end_managed_frame stays alive until the frame's end";
+const char* const MF_CONTROL = "an object the engine releases on a plugin-owned thread outside a managed frame is destroyed at once when no thread holds a frame (control)";
+const char* const MF_LOCALS = "an object a plugin-owned thread creates inside begin/end_managed_frame that nothing holds is collected at the frame's end";
+const char* const MF_EXCEPTION = "a managed exception left pending on a plugin-owned thread inside begin/end_managed_frame is handled at the frame's end";
+
+// The thread context's pending managed exception: the object at +0x50 (ReClass UnkThreadContextObject), its pointer at
+// +0x18, as VMContext::has_exception reads it.
+constexpr uintptr_t CONTEXT_EXCEPTION_OBJECT = 0x50, EXCEPTION_OBJECT_PENDING = 0x18;
+
+std::atomic<bool> g_mf_started{false}, g_mf_done{false};
+// The pending-exception test runs on the same thread once MF_EXCEPTION's pending FAIL is written (it could crash the
+// game where the scope calls a wrong UnhandledException); on_present records its result when g_mf_exception_done is set.
+std::atomic<bool> g_mf_exception_go{false}, g_mf_exception_done{false}, g_mf_exception_recorded{false};
+Result g_mf_exception_result{};
+std::atomic<REFrameworkVMContextHandle> g_game_context{}; // the game thread's, from on_pre_update
+std::vector<std::pair<Suite*, Result>> g_mf_results{}; // the thread's; read once g_mf_done is set
+
+void mf_record(Suite& suite, const char* name, bool ok, const std::string& detail) {
+    g_mf_results.push_back({&suite, Result{name, ok ? "PASS" : "FAIL", detail}});
+}
+
+void mf_skip(Suite& suite, const char* name, const std::string& why) {
+    g_mf_results.push_back({&suite, Result{name, "SKIP", why}});
+}
+
+struct FrameCounters {
+    int32_t reference_count{}, depth{}, vm_count{};
+    bool read{};
+
+    bool same_thread_state(const FrameCounters& o) const {
+        return read && o.read && reference_count == o.reference_count && depth == o.depth;
+    }
+
+    std::string str() const {
+        return read ? fmt("rc %d depth %d VM %d", reference_count, depth, vm_count) : std::string{"unreadable"};
+    }
+};
+
+// The VM's page is checked once: in the game's teardown (the MF_SHUTDOWN callback in TerminateScene) a call of this
+// function took ~2 ms in RE4 with the VirtualQuery in is_readable, and microseconds without it.
+std::atomic<uintptr_t> g_readable_vm{};
+
+FrameCounters read_frame_counters(REFrameworkVMContextHandle ctx) {
+    FrameCounters c{};
+    uintptr_t vm{};
+    const auto p = (uintptr_t)ctx;
+    c.read = copy_guarded(p + CONTEXT_REFERENCE_COUNT, &c.reference_count, sizeof(int32_t)) &&
+        copy_guarded(p + CONTEXT_LOCAL_FRAME_DEPTH, &c.depth, sizeof(int32_t)) && copy_guarded(p + CONTEXT_VM, &vm, sizeof(vm)) &&
+        (vm == g_readable_vm.load() || is_readable(vm + VM_GLOBAL_FRAME_COUNT, sizeof(int32_t))) &&
+        copy_guarded(vm + VM_GLOBAL_FRAME_COUNT, &c.vm_count, sizeof(int32_t));
+    if (c.read) {
+        g_readable_vm = vm;
+    }
+    return c;
+}
+
+int32_t count_at(uintptr_t addr) {
+    int32_t v{INT32_MIN};
+    copy_guarded(addr + OBJECT_REFERENCE_COUNT, &v, sizeof(v));
+    return v;
+}
+
+uint8_t slot_at(uintptr_t addr) {
+    uint8_t k{};
+    copy_guarded(addr + OBJECT_SLOT, &k, sizeof(k));
+    return k;
+}
+
+uintptr_t page_at(uintptr_t addr) {
+    const auto k = slot_at(addr);
+    return k == 0 ? 0 : addr - PAGE_SLOT_SIZE * k;
+}
+
+// The engine store/release pair on new System.Object[4] arrays in one engine page: a (tracked), keep (held with
+// add_ref, so the page outlives an immediate release) and second (the second release).
+struct EnginePair {
+    API::ManagedObject* a{};
+    API::ManagedObject* keep{};
+    API::ManagedObject* second{};
+    uintptr_t page{};
+    int32_t stored{}, before{}, count{}, after{};
+    FrameCounters at_release{}, after_release{};
+};
+
+// New arrays until one is the first object (k = 4) of a page that is still local (count < 0, and k = 0 for the page
+// itself) and the next one lands in the same page, as new_page_pair in the Lua suite; then keep is held and the layout
+// checked. Returns the reason when that fails (a SKIP: the game's pages can't be recognized).
+std::string new_engine_pair(API::TypeDefinition* object_t, EnginePair& p) {
+    API::ManagedObject* first{};
+    uintptr_t first_page{};
+
+    for (int i = 0; i < 400 && p.a == nullptr; ++i) {
+        const auto arr = API::get()->create_managed_array(object_t, 4);
+        if (arr == nullptr) {
+            return "create_managed_array(System.Object, 4) returned null";
+        }
+        const auto page = page_at((uintptr_t)arr);
+        if (first != nullptr && page == first_page) {
+            p.a = first;
+            p.keep = arr;
+            p.page = page;
+            break;
+        }
+        first = nullptr;
+        if (slot_at((uintptr_t)arr) == 4 && page != 0 && count_at(page) < 0 && slot_at(page) == 0) {
+            first = arr;
+            first_page = page;
+        }
+    }
+
+    if (p.a == nullptr) {
+        return "no new System.Object[4] array started a local engine page in 400 allocations";
+    }
+
+    p.second = API::get()->create_managed_array(object_t, 4);
+    p.keep->add_ref();
+
+    if (count_at(p.page) != 1 || count_at((uintptr_t)p.keep) != 1 || p.second == nullptr || page_at((uintptr_t)p.second) != p.page) {
+        return fmt("engine page layout not recognized: page count %d, kept array count %d, next array in the page %d",
+            count_at(p.page), count_at((uintptr_t)p.keep), p.second != nullptr && page_at((uintptr_t)p.second) == p.page);
+    }
+
+    return {};
+}
+
+// SetValue(a, 0), then before_release(), then SetValue(null, 0) with the counts around it, then the second pair.
+template <typename F>
+std::string engine_store_release(API::Method* set_value, API::ManagedObject* holder, REFrameworkVMContextHandle ctx, EnginePair& p,
+    F before_release) {
+    const auto set = [&](API::ManagedObject* value, uintptr_t index) {
+        return !set_value->invoke(holder, std::vector<void*>{value, (void*)index}).exception_thrown;
+    };
+    if (!set(p.a, 0)) {
+        return "SetValue(array, 0) threw";
+    }
+    p.stored = count_at((uintptr_t)p.a);
+    p.before = count_at(p.page);
+    before_release();
+    p.at_release = read_frame_counters(ctx);
+    if (!set(nullptr, 0)) {
+        return "SetValue(null, 0) threw";
+    }
+    p.after_release = read_frame_counters(ctx);
+    p.count = count_at((uintptr_t)p.a);
+    p.after = count_at(p.page);
+    if (!set(p.second, 1) || !set(nullptr, 1)) {
+        return "the second array's SetValue pair threw";
+    }
+    return {};
+}
+
+DWORD WINAPI managed_frame_thread(LPVOID) {
+    const auto vmc = g_param->sdk->vm_context;
+    const auto& api = API::get();
+    const auto ctx = (REFrameworkVMContextHandle)api->get_vm_context();
+    const bool exists = g_param->version->minor >= 17 && vmc->begin_managed_frame != nullptr && vmc->end_managed_frame != nullptr;
+    mf_record(g_api, MF_EXISTS, exists, fmt("REFramework plugin API %d.%d", g_param->version->major, g_param->version->minor));
+
+    if (!exists || ctx == nullptr) {
+        const auto why = ctx == nullptr ? "get_vm_context() returned null on a plugin-owned thread" : "the functions are missing";
+        for (const auto name : {MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) mf_record(g_api, name, false, why);
+        for (const auto name : {MF_DEFERRED, MF_CONTROL, MF_LOCALS}) mf_record(g_regression, name, false, why);
+        g_mf_exception_result = Result{MF_EXCEPTION, "FAIL", why};
+        g_mf_exception_done = true;
+        g_mf_done = true;
+        return 0;
+    }
+
+    const auto tdb = api->tdb();
+    const auto object_t = tdb->find_type("System.Object");
+    const auto array_t = tdb->find_type("System.Array");
+    const auto set_value = array_t != nullptr ? array_t->find_method("SetValue(System.Object, System.Int32)") : nullptr;
+    const auto holder = api->create_managed_array(object_t, 2);
+    std::vector<API::ManagedObject*> held{};
+    if (holder != nullptr) {
+        holder->add_ref();
+        held.push_back(holder);
+    }
+
+    // The control, outside any frame: pairs until five were made while no thread held a frame (the VM's global frame
+    // count 0 right before and right after the release), at most 40. Before each release the thread waits up to 50 ms
+    // for a moment the count is 0.
+    if (set_value == nullptr || holder == nullptr) {
+        mf_skip(g_regression, MF_CONTROL, "System.Array.SetValue(System.Object, System.Int32) is not in this game");
+    } else {
+        int decisive{}, immediate{}, tries{};
+        std::string layout_why{}, error{}, last{};
+        for (; tries < 40 && decisive < 5; ++tries) {
+            EnginePair p{};
+            layout_why = new_engine_pair(object_t, p);
+            if (p.keep != nullptr) held.push_back(p.keep);
+            if (!layout_why.empty()) break;
+            error = engine_store_release(set_value, holder, ctx, p, [&] {
+                const auto until = GetTickCount64() + 50;
+                while (read_frame_counters(ctx).vm_count != 0 && GetTickCount64() < until) SwitchToThread();
+            });
+            if (!error.empty()) break;
+            if (p.at_release.vm_count == 0 && p.after_release.vm_count == 0) {
+                ++decisive;
+                immediate += p.count == 0;
+                last = fmt("thread %s at the release; array count right after SetValue(null) %d (0: destroyed at once), page %d -> %d",
+                    p.at_release.str().c_str(), p.count, p.before, p.after);
+            }
+        }
+        if (!error.empty()) {
+            mf_record(g_regression, MF_CONTROL, false, error);
+        } else if (!layout_why.empty() && decisive == 0) {
+            mf_skip(g_regression, MF_CONTROL, layout_why);
+        } else if (decisive == 0) {
+            mf_skip(g_regression, MF_CONTROL, fmt("another thread held an engine frame at each of %d releases", tries));
+        } else {
+            mf_record(g_regression, MF_CONTROL, immediate > 0, fmt("%d of %d releases made while no thread held a frame destroyed "
+                "the array at once (%d tries); last: %s", immediate, decisive, tries, last.c_str()));
+        }
+    }
+
+    // The API: nesting, balance, an end with no begin left, another thread's context.
+    {
+        const auto c0 = read_frame_counters(ctx);
+        const auto r1 = vmc->begin_managed_frame(ctx);
+        const auto c1 = read_frame_counters(ctx);
+        const auto r2 = vmc->begin_managed_frame(ctx);
+        const auto c2 = read_frame_counters(ctx);
+        const auto e2 = vmc->end_managed_frame(ctx);
+        const auto c3 = read_frame_counters(ctx);
+        const auto e1 = vmc->end_managed_frame(ctx);
+        const auto c4 = read_frame_counters(ctx);
+        const auto e0 = vmc->end_managed_frame(ctx);
+        const auto c5 = read_frame_counters(ctx);
+        const bool ok = c0.read && c0.reference_count == 0 && r1 == REFRAMEWORK_ERROR_NONE && r2 == REFRAMEWORK_ERROR_NONE &&
+            e2 == REFRAMEWORK_ERROR_NONE && e1 == REFRAMEWORK_ERROR_NONE && e0 == REFRAMEWORK_ERROR_NO_FRAME &&
+            c1.read && c1.reference_count == 1 && c1.depth == c0.depth + 1 && c1.vm_count >= 1 &&
+            c2.read && c2.reference_count == 2 && c2.depth == c0.depth + 2 &&
+            c3.read && c3.reference_count == 1 && c3.depth == c0.depth + 1 &&
+            c4.same_thread_state(c0) && c5.same_thread_state(c0);
+        mf_record(g_api, MF_NESTING, ok, fmt("results begin %d, begin %d, end %d, end %d, extra end %d; %s -> %s -> %s -> %s -> %s -> %s",
+            r1, r2, e2, e1, e0, c0.str().c_str(), c1.str().c_str(), c2.str().c_str(), c3.str().c_str(), c4.str().c_str(), c5.str().c_str()));
+
+        const auto game = g_game_context.load();
+        const auto g0 = read_frame_counters(ctx);
+        const auto rb = game != nullptr ? vmc->begin_managed_frame(game) : REFRAMEWORK_ERROR_NONE;
+        const auto g1 = read_frame_counters(ctx);
+        const auto re = game != nullptr ? vmc->end_managed_frame(game) : REFRAMEWORK_ERROR_NONE;
+        // A begin with another context counts as none: this thread's own pair still balances.
+        const auto rs = vmc->begin_managed_frame(ctx);
+        const auto rse = vmc->end_managed_frame(ctx);
+        const auto g2 = read_frame_counters(ctx);
+        mf_record(g_api, MF_OTHER_CONTEXT, game != nullptr && game != ctx && rb == REFRAMEWORK_ERROR_WRONG_THREAD &&
+            re == REFRAMEWORK_ERROR_WRONG_THREAD && rs == REFRAMEWORK_ERROR_NONE && rse == REFRAMEWORK_ERROR_NONE &&
+            g1.same_thread_state(g0) && g2.same_thread_state(g0),
+            game == nullptr ? std::string{"no game thread context recorded"} : fmt("begin %d, end %d with the game thread's context; "
+            "then begin %d, end %d with this thread's; %s -> %s -> %s", rb, re, rs, rse, g0.str().c_str(), g1.str().c_str(), g2.str().c_str()));
+
+        const auto s0 = read_frame_counters(ctx);
+        FrameCounters s1{};
+        bool opened{};
+        {
+            API::ManagedFrame frame{};
+            opened = frame.opened();
+            s1 = read_frame_counters(ctx);
+        }
+        const auto s2 = read_frame_counters(ctx);
+        mf_record(g_api, MF_SCOPE, opened && s1.read && s1.reference_count == s0.reference_count + 1 && s1.depth == s0.depth + 1 &&
+            s2.same_thread_state(s0), fmt("opened %d; %s -> %s -> %s", opened, s0.str().c_str(), s1.str().c_str(), s2.str().c_str()));
+    }
+
+    // The pair inside a frame: deferred to the frame's end, then carried out.
+    if (set_value == nullptr || holder == nullptr) {
+        mf_skip(g_regression, MF_DEFERRED, "System.Array.SetValue(System.Object, System.Int32) is not in this game");
+    } else {
+        EnginePair p{};
+        const auto begun = vmc->begin_managed_frame(ctx);
+        const auto in_frame = read_frame_counters(ctx);
+        auto why = new_engine_pair(object_t, p);
+        if (p.keep != nullptr) held.push_back(p.keep);
+        const bool layout = why.empty();
+        if (layout) why = engine_store_release(set_value, holder, ctx, p, [] {});
+        const auto ended = vmc->end_managed_frame(ctx);
+        const auto ended_at = GetTickCount64();
+        int32_t a_count = layout && why.empty() ? count_at((uintptr_t)p.a) : INT32_MIN;
+        while (layout && why.empty() && a_count != 0 && GetTickCount64() - ended_at < RELEASE_BOUND_MS) {
+            Sleep(10);
+            a_count = count_at((uintptr_t)p.a);
+        }
+        const auto waited = GetTickCount64() - ended_at;
+
+        if (!layout) {
+            mf_skip(g_regression, MF_DEFERRED, why);
+        } else {
+            const auto detail = fmt("begin %d, end %d; in the frame %s; array count %d once stored, %d right after SetValue(null) (0: "
+                "destroyed at once), %d %llu ms after the frame's end; page count %d -> %d",
+                begun, ended, in_frame.str().c_str(), p.stored, p.count, a_count, waited, p.before, p.after);
+            mf_record(g_regression, MF_DEFERRED, why.empty() && begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE &&
+                in_frame.read && in_frame.reference_count >= 1 && in_frame.vm_count >= 1 && p.stored == 1 && p.before == 2 &&
+                p.count == 1 && p.after == 2 && a_count == 0, why.empty() ? detail : why + "; " + detail);
+        }
+    }
+
+    // The thread's locals: on a thread the game doesn't run no engine transition collects them, so the frame's end must
+    // (its LocalFrameGC). LocalFrameGC rewinds the thread's page to its high-water mark (the end of the last add_ref'd
+    // object in it) and zero-fills everything above, which collects the locals there (reframework#engine-invariants).
+    // keep, add_ref'd, holds the page and sets that mark; second, the next new array in the page, is never stored
+    // anywhere: a local (negative count) inside the frame, zeroed (count 0) when the frame ends, while keep stays at 1.
+    // Without the collection second stays a local for good, with every other local the thread made.
+    {
+        EnginePair p{};
+        const auto begun = vmc->begin_managed_frame(ctx);
+        const auto why = new_engine_pair(object_t, p);
+        if (p.keep != nullptr) held.push_back(p.keep);
+        const auto local = why.empty() ? count_at((uintptr_t)p.second) : INT32_MIN;
+        const auto ended = vmc->end_managed_frame(ctx);
+        const auto after = why.empty() ? count_at((uintptr_t)p.second) : INT32_MIN;
+        const auto keep_after = why.empty() ? count_at((uintptr_t)p.keep) : INT32_MIN;
+
+        if (!why.empty()) {
+            mf_skip(g_regression, MF_LOCALS, why);
+        } else {
+            mf_record(g_regression, MF_LOCALS, begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE && local < 0 && after == 0 &&
+                keep_after == 1, fmt("begin %d, end %d; unheld array count %d in the frame (negative: a local), %d right after the frame's end "
+                "(0: collected); kept array %d; page count %d (array below the kept one %d)", begun, ended, local, after, keep_after,
+                count_at(p.page), count_at((uintptr_t)p.a)));
+        }
+    }
+
+    // Give the kept arrays back inside a frame, so their releases are deferred too.
+    vmc->begin_managed_frame(ctx);
+    for (const auto obj : held) obj->release();
+    vmc->end_managed_frame(ctx);
+
+    g_mf_done = true;
+
+    // A managed exception pending at the frame's end, as managed code leaves it when it throws and nothing catches it:
+    // the frame's leave calls the engine's UnhandledException, which takes it out of the context (has_exception false
+    // right after the end). The test puts a new System.Exception there itself; the engine's handler logs it. Where the
+    // leave doesn't handle it, the test clears it afterwards so the thread's next frame doesn't find it.
+    for (int i = 0; i < 6000 && !g_mf_exception_go; ++i) Sleep(10);
+    g_mf_exception_result = [&]() -> Result {
+        if (!g_mf_exception_go) {
+            return {MF_EXCEPTION, "FAIL", "the pending FAIL was not written within 60 s"};
+        }
+        const auto exception_t = tdb->find_type("System.Exception");
+        if (exception_t == nullptr) {
+            return {MF_EXCEPTION, "FAIL", "System.Exception not found"};
+        }
+        uintptr_t object{}, pending_before{1}, pending_after{1};
+        if (!copy_guarded((uintptr_t)ctx + CONTEXT_EXCEPTION_OBJECT, &object, sizeof(object)) || object == 0 ||
+            !is_readable(object + EXCEPTION_OBJECT_PENDING, sizeof(uintptr_t))) {
+            return {MF_EXCEPTION, "FAIL", fmt("the thread context's exception object (+0x50) is %p", (void*)object)};
+        }
+        const auto begun = vmc->begin_managed_frame(ctx);
+        // Made as managed code makes it (the handler prints its message).
+        const auto exception = exception_t->create_instance();
+        const auto ctor = exception_t->find_method(".ctor(System.String)");
+        const auto message = api->create_managed_string(L"rftest: a managed exception left pending at the frame's end");
+        if (exception == nullptr || ctor == nullptr || message == nullptr ||
+            ctor->invoke(exception, std::vector<void*>{message}).exception_thrown) {
+            vmc->end_managed_frame(ctx);
+            return {MF_EXCEPTION, "FAIL", fmt("System.Exception %p, .ctor(System.String) %p, message %p, or the .ctor threw", (void*)exception,
+                (void*)ctor, (void*)message)};
+        }
+        // One reference for the pending slot (in case the handler releases it) and one kept by the test.
+        exception->add_ref();
+        exception->add_ref();
+        copy_guarded(object + EXCEPTION_OBJECT_PENDING, &pending_before, sizeof(pending_before));
+        const auto target = (uintptr_t)exception;
+        const auto armed = pending_before == 0 && write_guarded(object + EXCEPTION_OBJECT_PENDING, &target, sizeof(target));
+        const auto pending = armed && vmc->has_exception(ctx);
+        const auto ended = vmc->end_managed_frame(ctx);
+        copy_guarded(object + EXCEPTION_OBJECT_PENDING, &pending_after, sizeof(pending_after));
+        const auto still = armed && vmc->has_exception(ctx);
+        if (pending_after != 0 && pending_after == target) {
+            const uintptr_t none{};
+            write_guarded(object + EXCEPTION_OBJECT_PENDING, &none, sizeof(none));
+        }
+        vmc->begin_managed_frame(ctx);
+        exception->release();
+        vmc->end_managed_frame(ctx);
+        const auto ok = begun == REFRAMEWORK_ERROR_NONE && ended == REFRAMEWORK_ERROR_NONE && armed && pending && pending_after == 0 && !still;
+        return {MF_EXCEPTION, ok ? "PASS" : "FAIL", fmt("begin %d, end %d; pending slot %p before, exception %p put there (has_exception %d), "
+            "slot %p right after the frame's end (has_exception %d; 0: handled)", begun, ended, (void*)pending_before, (void*)target,
+            pending, (void*)pending_after, still)};
+    }();
+    g_mf_exception_done = true;
+    return 0;
+}
+
+bool on_pre_gui_draw(void*, void*) {
+    g_gui_draw_frame.sample();
+    return true;
+}
+
+// Window messages reach plugins on the thread that runs the game window's procedure (not the game thread in RE2). The
+// stress from a plugin's on_message crashed RE2 on master. on_pre_update posts WM_NULL to the game window so the
+// callback runs in every game.
+bool on_message_frame(void*, unsigned int, unsigned long long, long long) {
+    g_message_frame.sample();
+    return true;
+}
+
+// The lines of REFramework's log that contain needle, or -1 when it can't be read. The log is re2_framework_log.txt in
+// the game folder, or in %APPDATA%\REFramework\<executable name> where REFramework can't write the game folder;
+// REFramework flushes it at every line.
+int count_log_lines(const std::string& needle, std::filesystem::path& path) {
+    std::vector<std::filesystem::path> candidates{game_dir() / "re2_framework_log.txt"};
+    wchar_t exe[MAX_PATH]{}, appdata[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (const auto n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH); n > 0 && n < MAX_PATH) {
+        candidates.push_back(std::filesystem::path{appdata} / "REFramework" / std::filesystem::path{exe}.stem() / "re2_framework_log.txt");
+    }
+    for (const auto& candidate : candidates) {
+        std::ifstream f{candidate};
+        if (!f) {
+            continue;
+        }
+        path = candidate;
+        int count{};
+        for (std::string line; std::getline(f, line);) {
+            count += line.find(needle) != std::string::npos;
+        }
+        return count;
+    }
+    return -1;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// The game's teardown (#1910). A frame a plugin thread held while the game's teardown entries released objects made
+// the engine defer those releases to FinalizeVM, which destroyed them after the systems they use were gone (Kunitsu-Gami
+// crashed at exit). From the first Terminate* / Finalize* application entry REFramework opens no frame: begin returns
+// NOT_AVAILABLE. TerminateScene is the first teardown entry in every supported game, and REFramework's trigger runs
+// before the entry's pre callbacks. The test can only run at the game's exit, after the runner has every other result:
+// it is pre-recorded as a FAIL ("at shutdown:") that the result replaces, so a game that exits without running the
+// entry leaves it red. The runner reads the results once the game has exited.
+// The callback only makes the calls and records what it sees; a worker thread counts the log lines and writes the
+// result. Holding the game thread in TerminateScene for ~20 ms let RE4 present again after its close's device reset,
+// and the game's Present then failed (Fatal D3D error 22). The exit can't do the work: REFramework turns the process's
+// exit into TerminateProcess, so no DLL detach or atexit handler of the plugin runs. A game that ends before the worker
+// is done leaves the pre-recorded FAIL.
+// ----------------------------------------------------------------------------------------------------------------
+const char* const MF_SHUTDOWN = "from the game's first teardown entry (TerminateScene) begin_managed_frame refuses with NOT_AVAILABLE and opens no frame";
+
+struct ShutdownSeen {
+    bool missing{}; // begin_managed_frame / end_managed_frame are missing
+    DWORD thread{};
+    int begun{}, ended{}, extra{};
+    FrameCounters before{}, in_frame{}, after{};
+    double callback_ms{};
+};
+ShutdownSeen g_shutdown_seen{};
+HANDLE g_shutdown_seen_event{}; // set once the callback has filled g_shutdown_seen
+
+DWORD WINAPI shutdown_result_thread(LPVOID) {
+    WaitForSingleObject(g_shutdown_seen_event, INFINITE);
+    const auto& s = g_shutdown_seen;
+    if (s.missing) {
+        g_regression.set(MF_SHUTDOWN, "FAIL", "begin_managed_frame / end_managed_frame are missing");
+        g_regression.write();
+        return 0;
+    }
+
+    std::filesystem::path log{};
+    const auto lines = count_log_lines("[ManagedFrame] The game shuts down (TerminateScene)", log);
+    const auto ok = s.begun == REFRAMEWORK_ERROR_NOT_AVAILABLE && s.ended == REFRAMEWORK_ERROR_NONE && s.extra == REFRAMEWORK_ERROR_NO_FRAME &&
+        s.in_frame.same_thread_state(s.before) && s.after.same_thread_state(s.before) && lines == 1;
+    g_regression.set(MF_SHUTDOWN, ok ? "PASS" : "FAIL", fmt("game thread %lu: begin %d (want %d NOT_AVAILABLE), end %d, extra end %d (want %d); "
+        "%s before, %s after the begin, %s after the ends; log lines for the trigger at TerminateScene: %d (want 1; %s); callback %.3f ms",
+        s.thread, s.begun, REFRAMEWORK_ERROR_NOT_AVAILABLE, s.ended, s.extra, REFRAMEWORK_ERROR_NO_FRAME, s.before.str().c_str(),
+        s.in_frame.str().c_str(), s.after.str().c_str(), lines, lines < 0 ? "no log found" : log.string().c_str(), s.callback_ms));
+    g_regression.write();
+    return 0;
+}
+
+void on_pre_terminate_scene() {
+    LARGE_INTEGER t0{}, t1{}, freq{};
+    QueryPerformanceCounter(&t0);
+    static bool ran{};
+    if (ran) {
+        return;
+    }
+    ran = true;
+
+    auto& s = g_shutdown_seen;
+    s.thread = GetCurrentThreadId();
+    const auto vmc = g_param->sdk->vm_context;
+    if (vmc->begin_managed_frame == nullptr || vmc->end_managed_frame == nullptr) {
+        s.missing = true;
+    } else {
+        const auto ctx = (REFrameworkVMContextHandle)g_param->sdk->functions->get_vm_context();
+        s.before = read_frame_counters(ctx);
+        s.begun = vmc->begin_managed_frame(ctx);
+        s.in_frame = read_frame_counters(ctx);
+        s.ended = vmc->end_managed_frame(ctx); // a refused begin still counts as one: its end ends nothing
+        s.extra = vmc->end_managed_frame(ctx);
+        s.after = read_frame_counters(ctx);
+    }
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&freq);
+    s.callback_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    SetEvent(g_shutdown_seen_event);
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// A begin_managed_frame a callback leaves open (#1910). It keeps the VM's global frame count above 0, so the engine
+// carries out no thread's deferred releases, and a thread that keeps running (the game thread) is never logged at its
+// exit. REFramework's dispatch logs it when it ends, once per thread. The game thread's post-UpdateBehavior callback
+// begins a frame in LEFT_OPEN_BEGINS consecutive frames without ending it (a plugin that forgets its end every frame),
+// then ends them all in the next one, so the rest of the run has its deferred releases again. Then it counts the log
+// lines that name the game thread: exactly one. It starts once the Lua suites and the managed frame thread are done
+// (their tests read the VM's global frame count); on_present records the result.
+// ----------------------------------------------------------------------------------------------------------------
+const char* const MF_LEFT_OPEN = "a begin_managed_frame a callback leaves open is logged when the dispatch ends, once per thread";
+constexpr int LEFT_OPEN_BEGINS = 5;
+std::atomic<bool> g_lo_done{false};
+bool g_lo_recorded{false}; // on_present's
+Result g_lo_result{};
+
+// One step per post-UpdateBehavior call on the game thread.
+void left_open_step() {
+    static int step{};
+    static FrameCounters before{};
+    static std::string begins{};
+    static bool begins_ok{true};
+
+    const auto vmc = g_param->sdk->vm_context;
+    const auto ctx = (REFrameworkVMContextHandle)g_param->sdk->functions->get_vm_context();
+    if (vmc->begin_managed_frame == nullptr || vmc->end_managed_frame == nullptr) {
+        g_lo_result = Result{MF_LEFT_OPEN, "FAIL", "begin_managed_frame / end_managed_frame are missing"};
+        g_lo_done = true;
+        return;
+    }
+
+    if (step < LEFT_OPEN_BEGINS) {
+        if (step == 0) {
+            before = read_frame_counters(ctx);
+        }
+        const auto r = vmc->begin_managed_frame(ctx);
+        begins += fmt("%s%d", step == 0 ? "" : ", ", r);
+        begins_ok = begins_ok && r == REFRAMEWORK_ERROR_NONE;
+        ++step;
+        return;
+    }
+
+    std::string ends{};
+    bool ends_ok{true};
+    for (int i = 0; i < LEFT_OPEN_BEGINS; ++i) {
+        const auto r = vmc->end_managed_frame(ctx);
+        ends += fmt("%s%d", i == 0 ? "" : ", ", r);
+        ends_ok = ends_ok && r == REFRAMEWORK_ERROR_NONE;
+    }
+    const auto extra = vmc->end_managed_frame(ctx);
+    const auto after = read_frame_counters(ctx);
+    std::filesystem::path log{};
+    const auto lines = count_log_lines(fmt("[ManagedFrame] Thread %lu left ", GetCurrentThreadId()), log);
+    const auto ok = begins_ok && ends_ok && extra == REFRAMEWORK_ERROR_NO_FRAME && after.same_thread_state(before) && lines == 1;
+    g_lo_result = Result{MF_LEFT_OPEN, ok ? "PASS" : "FAIL", fmt("begins in %d callbacks: %s; then ends %s, extra end %d; game thread %s before, "
+        "%s after; log lines naming game thread %lu as having left a begin open: %d (want 1; %s)", LEFT_OPEN_BEGINS, begins.c_str(), ends.c_str(),
+        extra, before.str().c_str(), after.str().c_str(), GetCurrentThreadId(), lines, lines < 0 ? "no log found" : log.string().c_str())};
+    g_lo_done = true;
+}
+
 void on_pre_update() {
     ++g_pre_update;
+    g_pre_update_frame.sample();
+    g_game_context = g_param->sdk->functions->get_vm_context();
+
+    static const HWND game_wnd = [] {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        const auto swapchain = (IDXGISwapChain*)g_param->renderer_data->swapchain;
+        return swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&desc)) ? desc.OutputWindow : HWND{};
+    }();
+    if (game_wnd != nullptr && g_message_frame.samples < 60) {
+        PostMessageW(game_wnd, WM_NULL, 0, 0);
+    }
 
     if (g_runtime_requested) {
         g_runtime_requested = false;
         api_runtime_tests();
+        regression_retype_tests();
         api_hook_install();
     }
 
@@ -1337,8 +3066,11 @@ void on_pre_update() {
     }
 }
 
+bool lua_suites_done();
+
 void on_post_update() {
     ++g_post_update;
+    g_post_update_frame.sample();
 
     // add_hook installs immediately; exercise it from the game thread a few frames after installing.
     // g_hooks_tested is set only once the test has recorded its results: on_present writes the file as soon as it sees it.
@@ -1348,6 +3080,18 @@ void on_post_update() {
         api_hook_test();
         api_init_hook_test();
         g_hooks_tested = true;
+    }
+
+    // The managed frame thread, once the Lua suites are done (its frame counts in the VM's global frame count, which
+    // their tests read).
+    if (!g_mf_started && g_stage.load() == Stage::WaitLua && (lua_suites_done() || g_stage_frame > 3000)) {
+        g_mf_started = true;
+        CreateThread(nullptr, 0, managed_frame_thread, nullptr, 0, nullptr);
+    }
+
+    // A begin left open by a callback, once the pending FAIL is written (WaitLua in on_present).
+    if (!g_lo_done && g_stage.load() >= Stage::LuaCreated) {
+        left_open_step();
     }
 }
 
@@ -1367,6 +3111,20 @@ void on_present() {
             (int)g_hooks_tested.load(), (int)g_ms_done.load());
     }
 
+    // The pending-exception test's result, once its pending FAIL is written (WaitLua below) and the thread is done.
+    if (g_mf_exception_go && g_mf_exception_done && !g_mf_exception_recorded) {
+        g_mf_exception_recorded = true;
+        g_regression.set(g_mf_exception_result.name, g_mf_exception_result.status.c_str(), g_mf_exception_result.detail);
+        g_regression.write();
+    }
+
+    // The left-open test's result, once the game thread is done with it.
+    if (g_lo_done && !g_lo_recorded) {
+        g_lo_recorded = true;
+        g_regression.set(g_lo_result.name, g_lo_result.status.c_str(), g_lo_result.detail);
+        g_regression.write();
+    }
+
     switch (g_stage.load()) {
     case Stage::WaitGame:
         if (frame >= 30) {
@@ -1384,8 +3142,19 @@ void on_present() {
         break;
 
     case Stage::WaitLua:
-        // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames.
-        if (g_hooks_tested && g_ms_done && (lua_suites_done() || g_stage_frame > 3000)) {
+        // Wait for the Lua suites (so a hang below cannot cost their results), at most ~3000 frames, for the game's
+        // first GUI element (MH Wilds draws none for 480 to 540 frames after the scripts load), at most 1800 frames, and
+        // for the managed frame thread, at most MANAGED_FRAME_BOUND frames after that.
+        if (g_hooks_tested && g_ms_done && (lua_suites_done() || g_stage_frame > 3000) &&
+            (g_gui_draw_frame.samples > 0 || g_stage_frame > 1800) && (g_mf_done || g_stage_frame > 3000 + MANAGED_FRAME_BOUND)) {
+            if (g_mf_done) {
+                for (const auto& [suite, r] : g_mf_results) suite->set(r.name, r.status.c_str(), r.detail);
+            } else {
+                const auto why = fmt("the plugin-owned thread did not finish within %d frames", 3000 + MANAGED_FRAME_BOUND);
+                for (const auto name : {MF_EXISTS, MF_NESTING, MF_OTHER_CONTEXT, MF_SCOPE}) g_api.record(name, false, why);
+                for (const auto name : {MF_DEFERRED, MF_CONTROL, MF_LOCALS}) g_regression.record(name, false, why);
+            }
+
             auto& S = g_api;
             // Late, not in api_runtime_tests: by now the game has created most of its managed singletons, which is
             // when a fixed-size buffer in the wrapper runs out.
@@ -1403,10 +3172,26 @@ void on_present() {
             S.record("lock_lua / unlock_lua", true);
             S.write();
 
+            g_pre_update_frame.record("on_pre_application_entry(UpdateBehavior) callbacks run inside an engine frame");
+            g_post_update_frame.record("on_post_application_entry(UpdateBehavior) callbacks run inside an engine frame");
+            g_gui_draw_frame.record("on_pre_gui_draw_element callbacks run inside an engine frame");
+            g_message_frame.record("on_message callbacks run inside an engine frame");
+
             g_regression.set(REENTRANT_LUA_CREATED, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(REENTRANT_PRESENT, "FAIL", "pending: did not finish (deadlock?)");
             g_regression.set(TWO_STATES, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(FOREIGN_SWAPCHAIN, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(SWAPCHAIN_LOCK_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(SWAPCHAIN_RESET_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(WINDOW_FILTER_LATE, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(WINDOW_FILTER_NO_MESSAGES, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(PRESENT_CYCLE, "FAIL", "pending: did not finish (deadlock?)");
+            g_regression.set(MF_EXCEPTION, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(MF_LEFT_OPEN, "FAIL", "pending: did not finish (crashed or hung the game?)");
+            g_regression.set(MF_SHUTDOWN, "FAIL", "at shutdown: not run (the game exited without running its TerminateScene entry, "
+                "REFramework did not call on_pre_application_entry(TerminateScene), or the game ended before the result was written)");
             g_regression.write();
+            g_mf_exception_go = true;
 
             // Registering on_lua_state_created after the state exists calls the callback immediately; it then
             // registers another callback. Run on a separate thread: without the fix it deadlocks holding the lock.
@@ -1453,6 +3238,67 @@ void on_present() {
     case Stage::TwoStates:
         if (g_ts_done) {
             g_regression.write();
+            fs_start();
+            g_stage = Stage::ForeignSwapchain;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::ForeignSwapchain:
+        if (fs_step(g_stage_frame)) {
+            // Written before the lock-cycle test, which hangs the game without the fix.
+            g_regression.write();
+            cycle_start();
+            g_stage = Stage::SwapchainCycle;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::SwapchainCycle:
+        if (cycle_step(g_stage_frame)) {
+            // Written before the reset-cycle test, which hangs the game without the fix.
+            g_regression.write();
+            reset_cycle_start();
+            g_stage = Stage::SwapchainResetCycle;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::SwapchainResetCycle:
+        if (reset_cycle_step(g_stage_frame)) {
+            // Written before the window filter tests, which leave REFramework presenting another window's swap chain
+            // for a moment without the fix.
+            g_regression.write();
+            wf_start(g_wf_late);
+            g_stage = Stage::WindowFilterLate;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::WindowFilterLate:
+        if (wf_present_step(g_stage_frame)) {
+            // Written before the next window filter test, which hangs the game with a classification that sends the
+            // window a message.
+            g_regression.write();
+            wf_start(g_wf_no_messages);
+            g_stage = Stage::WindowFilterNoMessages;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::WindowFilterNoMessages:
+        if (wf_present_step(g_stage_frame)) {
+            // Written before the present-cycle test, which hangs the game without the fix.
+            g_regression.write();
+            pc_start();
+            g_stage = Stage::PresentCycle;
+            g_stage_frame = 0;
+        }
+        break;
+
+    case Stage::PresentCycle:
+        if (pc_present_step(g_stage_frame)) {
+            g_regression.write();
             g_stage = Stage::Done;
         }
         break;
@@ -1487,5 +3333,15 @@ extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFram
         f->on_pre_application_entry("UpdateBehavior", on_pre_update) && f->on_post_application_entry("UpdateBehavior", on_post_update) &&
         f->on_imgui_frame(on_imgui_frame));
     g_api.record("on_pre_application_entry rejects an empty name", !f->on_pre_application_entry("", on_pre_update));
+    g_reset_cb_registered = f->on_device_reset(on_device_reset_counted);
+    f->on_pre_gui_draw_element((REFOnPreGuiDrawElementCb)on_pre_gui_draw);
+    f->on_message(on_message_frame);
+    g_shutdown_seen_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (const auto t = CreateThread(nullptr, 0, shutdown_result_thread, nullptr, 0, nullptr)) {
+        CloseHandle(t);
+    }
+    if (!f->on_pre_application_entry("TerminateScene", on_pre_terminate_scene)) {
+        g_regression.record(MF_SHUTDOWN, false, "on_pre_application_entry(TerminateScene) returned false");
+    }
     return true;
 }

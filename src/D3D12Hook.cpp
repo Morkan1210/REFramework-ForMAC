@@ -83,6 +83,16 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
         std::this_thread::yield();
     }
 
+    // A swap chain for another window (an overlay's, an in-process VR runtime's) does not replace the game's: no reset,
+    // no rehook and no lock, because its creator may hold locks of its own. An OpenXR runtime creates its window inside
+    // xrBeginSession under OpenXR::sync_mtx, which VR::on_device_reset waits for while a resize holds the hook mutex.
+    const auto game_wnd = g_framework->get_window();
+
+    if (game_wnd != nullptr && hwnd != game_wnd) {
+        spdlog::info("create_swapchain: not the game's window ({:x}), passing it through", (uintptr_t)hwnd);
+        return create_swap_chain_fn(factory, device, hwnd, desc, p_fullscreen_desc, p_restrict_to_output, swap_chain);
+    }
+
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     bool hook_was_nullptr = g_d3d12_hook == nullptr;
@@ -1535,6 +1545,7 @@ void D3D12Hook::hook_impl() {
 
     auto& present_fn = s_swapchain_vtable[8]; // Present
     m_present_hook = std::make_unique<PointerHook>(&present_fn, &D3D12Hook::present);
+    s_original_present = m_present_hook->get_original<void*>();
 
     if (s_create_swapchain_hook == nullptr) {
         auto& create_swapchain_fn = s_factory_vtable[15]; // CreateSwapChainForHwnd
@@ -1576,6 +1587,18 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         std::this_thread::yield();
     }
 
+    HWND swapchain_wnd{nullptr};
+    swap_chain->GetHwnd(&swapchain_wnd);
+
+    // A Present for another window (an overlay's, an in-process VR runtime's preview window) reaches this hook in phase 1,
+    // through the vtable all swap chains of the class share. It goes to the original without the lock, because its caller
+    // may hold locks of its own that a reset holding the lock waits for (OpenXR::sync_mtx in VR::on_device_reset).
+    const auto game_wnd = g_framework->get_window();
+
+    if (game_wnd != nullptr && swapchain_wnd != game_wnd) {
+        return ((decltype(D3D12Hook::present)*)s_original_present)(swap_chain, sync_interval, flags, r9);
+    }
+
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
 
     auto d3d12 = g_d3d12_hook;
@@ -1587,9 +1610,6 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     } else {
         present_fn = d3d12->m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
     }
-
-    HWND swapchain_wnd{nullptr};
-    swap_chain->GetHwnd(&swapchain_wnd);
 
     if (d3d12->m_is_phase_1 && WindowFilter::get().is_filtered(swapchain_wnd)) {
         //present_fn = d3d12->m_present_hook->get_original<decltype(D3D12Hook::present)*>();
