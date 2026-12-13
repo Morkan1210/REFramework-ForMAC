@@ -1,3 +1,4 @@
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -5,6 +6,7 @@
 
 #include "utility/Thread.hpp"
 
+#include "D3D12Hook.hpp"
 #include "WindowsMessageHook.hpp"
 
 using namespace std;
@@ -40,7 +42,10 @@ WindowsMessageHook::WindowsMessageHook(HWND wnd)
     std::lock_guard _{ g_proc_mutex };
     spdlog::info("Initializing WindowsMessageHook");
 
-    utility::ThreadSuspender suspender{};
+    std::optional<utility::ThreadSuspender> suspender{};
+    if (!D3D12Hook::is_wine_on_macos()) {
+        suspender.emplace();
+    }
 
     g_windows_message_hook = this;
 
@@ -57,7 +62,10 @@ WindowsMessageHook::~WindowsMessageHook() {
     std::lock_guard _{ g_proc_mutex };
     spdlog::info("Destroying WindowsMessageHook");
 
-    utility::ThreadSuspender suspender{};
+    std::optional<utility::ThreadSuspender> suspender{};
+    if (!D3D12Hook::is_wine_on_macos()) {
+        suspender.emplace();
+    }
 
     remove();
     g_windows_message_hook = nullptr;
