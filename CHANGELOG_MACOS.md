@@ -1,5 +1,29 @@
 # REFramework-ForMAC Changelog
 
+## v1.1 (2026-12-13)
+
+**Monster Hunter Wilds: Ascendance Beta test (`AppID 3065170`)** 호환성 지원 및 Wine/macOS 환경의 `WindowsMessageHook` 네이티브 스레드 크래시를 해결한 업데이트입니다.
+
+### 검증 환경
+- **하드웨어 / OS**: Apple Silicon (macOS, Built-in `3024 × 1986` 120Hz)
+- **호환 레이어**: Bridgeplay (`bridgeplay-proton-winecx-11.17`, `D3DMetal`)
+- **대상 게임**: Monster Hunter Wilds: Ascendance Beta test (`AppID 3065170`, `buildid: 27268933`, REType `0x60` 레이아웃)
+- **권장 실행 옵션 (`3065170.conf` / `2246340.conf`)**: `BACKEND=d3dmetal`, `RETINA=1`, `MSYNC=1`, `NVAPI=1`, `D3DM_ENABLE_METALFX=1`, `DLSS_FG=1`, `DLLOVERRIDES=dinput8=n,b`
+- **배포 바이너리 SHA-256 (`dinput8.dll`)**:
+  `025a9ccebbca889b1c4095806deed3e2a6b4baee97da34812a2c77b0c736505b` (커밋 `cd4854a`, GitHub Actions Run `49101442601`)
+
+### 주요 수정 사항 및 패치 내역
+- **`8d2adb9` (Upstream `praydog/REFramework` `8dc5fef` 병합)**:
+  - `8dc5fef`: `REType` `0x60`/`0x68` 레이아웃을 게임 ID 테이블 대신 런타임에서 자동 감지하도록 반영 (Ascendance Beta 싱글톤/REType 스캔 크래시 해결).
+  - `a94e6d7`: MH Wilds 베타에서 `UpdateTransform`이 엉뚱한 함수를 후킹하던 문제 수정 반영.
+  - `898a284`, `9fa0902`, `2463061`: D3D12 멀티 윈도우 SwapChain/Present 데드락 방지 반영.
+  - `dc8a6f9` (`#1912`): Lua/플러그인 콜백을 엔진 Managed Frame 내부에서 실행하도록 안정화.
+- **`cd4854a` (`src/WindowsMessageHook.cpp`)**:
+  - Wine/macOS(`D3D12Hook::is_wine_on_macos()`) 환경에서 `WindowsMessageHook` 생성자·소멸자의 `utility::ThreadSuspender`를 생략하도록 수정.
+  - `SetWindowLongPtr` 전후로 프로세스 내 모든 스레드를 일괄 `SuspendThread`/`ResumeThread` 할 때 macOS 네이티브 스레드(`dyld shared cache`)에서 간헐적으로 발생하던 `0xc0000005` Access Violation 크래시를 근본 해결.
+
+---
+
 ## v1.0 (2026-12-03)
 
 Apple Silicon macOS (Wine / Bridgeplay + D3DMetal 4) 환경에서 **Monster Hunter Wilds** 및 RE Engine DX12 타이틀을 안정적으로 구동하기 위한 첫 정식 릴리스입니다.

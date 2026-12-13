@@ -1,8 +1,8 @@
-# REFramework-ForMAC (`v1.0`)
+# REFramework-ForMAC (`v1.1`)
 
-Apple Silicon **macOS (Wine / CrossOver / Bridgeplay + D3DMetal 4)** 환경에서 **Monster Hunter Wilds** 및 RE Engine DX12 게임을 안정적으로 실행하기 위한 커스텀 포크입니다.
+Apple Silicon **macOS (Wine / CrossOver / Bridgeplay + D3DMetal 4)** 환경에서 **Monster Hunter Wilds** 및 **Ascendance Beta (`3065170`)**, RE Engine DX12 게임을 안정적으로 실행하기 위한 커스텀 포크입니다.
 
-- **릴리스 & 다운로드**: [v1.0 Release (`v1.0-macos`)](https://github.com/Morkan1210/REFramework-ForMAC/releases/tag/v1.0-macos)
+- **릴리스 & 다운로드**: [v1.1 Release (`v1.1-macos`)](https://github.com/Morkan1210/REFramework-ForMAC/releases/tag/v1.1-macos)
 - **상세 패치 내역**: [CHANGELOG_MACOS.md](CHANGELOG_MACOS.md)
 - **포함 Lua 스크립트**: [scripts/macos/mac_custom_resolutions.lua](scripts/macos/mac_custom_resolutions.lua)
 
@@ -11,7 +11,7 @@ Apple Silicon **macOS (Wine / CrossOver / Bridgeplay + D3DMetal 4)** 환경에�
 1. **파일 설치**
    - 릴리스의 `dinput8.dll`을 게임 실행 파일(`MonsterHunterWilds.exe`)과 같은 폴더에 복사합니다.
    - Mac 네이티브 `1.52:1` 해상도(`1920x1260`, `2560x1680`, `3024x1986`, `3840x2522`) 및 외부 모니터 `2560x1440`을 인게임 `해상도 설정` 드롭다운에 추가하려면 `scripts/macos/mac_custom_resolutions.lua`를 게임 폴더 내 `reframework/autorun/` 경로에 복사합니다.
-2. **Bridgeplay 권장 환경 설정 (`2246340.conf`)**
+2. **Bridgeplay 권장 환경 설정 (`2246340.conf` / 베타 `3065170.conf`)**
    ```ini
    BACKEND=d3dmetal
    RETINA=1
